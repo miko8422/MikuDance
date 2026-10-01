@@ -1,0 +1,201 @@
+// `botmux manager news …` — manager_bot's X news tool. Collection itself is
+// the user's twitter-daily-digest project (twscrape + their X session); this
+// layer archives results in news.sqlite and tracks what was delivered.
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { defaultNewsPath, NewsStore, type DigestFile, type NewsPost, type StoredTweet } from './news.js';
+
+export const DEFAULT_NEWS_PROJECT = join(homedir(), '.botmux', 'chat-workspace', 'twitter-daily-digest');
+
+const USAGE = `botmux manager news — X (Twitter) news for manager_bot
+
+  collect [--json]                 run today's digest, archive it, print picks not yet delivered
+  posted <run-id>                  the brief for this run was sent (marks its picks delivered)
+  search "<query>" [--live] [--days N] [--limit N] [--latest] [--json]
+                                   archive search; --live queries X now and archives the results
+  recent [--days N] [--topic ID] [--author HANDLE] [--limit N] [--json]
+  status                           archive size, last run, delivery state
+  config --project DIR             where the twitter-daily-digest project lives`;
+
+interface Args { positional: string[]; flags: Map<string, string | true>; }
+
+function flag(args: Args, name: string): string | undefined {
+  const v = args.flags.get(name);
+  return typeof v === 'string' ? v : undefined;
+}
+
+function print(json: boolean, value: unknown, text: string): void {
+  process.stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
+}
+
+function projectDir(store: NewsStore): string {
+  return store.getSetting('project') ?? DEFAULT_NEWS_PROJECT;
+}
+
+function python(project: string): string {
+  const venv = join(project, '.venv', 'bin', 'python');
+  if (!existsSync(venv)) throw new Error(`no Python venv at ${venv}; set up the digest project first`);
+  return venv;
+}
+
+function run(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`timed out after ${Math.round(timeoutMs / 1000)}s`)); }, timeoutMs);
+    child.stdout.on('data', c => { stdout += String(c); });
+    child.stderr.on('data', c => { stderr = (stderr + String(c)).slice(-4000); });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('exit', code => { clearTimeout(timer); resolveRun({ code: code ?? 1, stdout, stderr }); });
+  });
+}
+
+/** Today's date in the digest's configured timezone (its output files use it). */
+function digestDate(project: string, now = new Date()): string {
+  let zone = 'Asia/Tokyo';
+  try { zone = JSON.parse(readFileSync(join(project, 'config.json'), 'utf8')).timezone ?? zone; } catch { /* default */ }
+  return new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+}
+
+function topicNames(project: string): Map<string, string> {
+  try {
+    const cfg = JSON.parse(readFileSync(join(project, 'config.json'), 'utf8')) as { search_topics?: Array<{ id: string; name?: string }> };
+    return new Map((cfg.search_topics ?? []).map(t => [t.id, t.name ?? t.id]));
+  } catch { return new Map(); }
+}
+
+function ago(iso: string): string {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+
+function oneLine(text: string | undefined, max: number): string {
+  const t = (text ?? '').replace(/https:\/\/t\.co\/\S+/g, '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+export function formatPost(p: NewsPost | StoredTweet, textMax = 280): string {
+  const m = p.metrics ?? {};
+  const lines = [`- @${p.author} · ${ago(p.created_at)} · ❤${m.like_count ?? 0} 🔁${m.retweet_count ?? 0} — ${oneLine(p.text, textMax) || '(media / link only)'}`];
+  if (p.quote) lines.push(`  ↳ quoting @${p.quote.author}: ${oneLine(p.quote.text, 160)}`);
+  if (p.link_preview?.title) lines.push(`  ↳ link: ${oneLine(p.link_preview.title, 120)}`);
+  const extra = (p.links ?? []).filter(l => /arxiv\.org|github\.com|huggingface\.co/.test(l)).slice(0, 2);
+  lines.push(`  ${p.url}${extra.length ? ` · ${extra.join(' · ')}` : ''}`);
+  return lines.join('\n');
+}
+
+async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
+  const project = projectDir(store);
+  const date = digestDate(project);
+  const md = join(project, 'output', `${date}.md`);
+  const res = await run(python(project), ['x_digest.py', '--output', md], project, 15 * 60_000);
+  // x_digest: 0 ok, 2 nothing collected, 1 config/session problem.
+  if (res.code !== 0 && res.code !== 2) throw new Error(`digest failed (exit ${res.code}): ${res.stderr.trim().split('\n').slice(-3).join(' | ') || 'no output'}`);
+  const file = JSON.parse(readFileSync(md.replace(/\.md$/, '.json'), 'utf8')) as DigestFile;
+  const runId = `daily-${date}-${Date.now().toString(36)}`;
+  const counts = store.ingestDigest(runId, date, file);
+  const picks = store.unposted(runId);
+  const pending = store.pendingRuns(runId);
+  const names = topicNames(project);
+
+  const bySection = new Map<string, typeof picks>();
+  for (const p of picks) {
+    const key = p.section === 'accounts' ? `@${p.author}` : names.get(p.matched_topics?.[0] ?? '') ?? (p.matched_topics?.[0] || 'other');
+    bySection.set(key, [...(bySection.get(key) ?? []), p]);
+  }
+  const topicKeys = [...bySection.keys()].filter(k => !k.startsWith('@'));
+  const accountKeys = [...bySection.keys()].filter(k => k.startsWith('@'));
+  const text = [
+    `X digest ${date} — run ${runId}`,
+    `collected ${file.search.length} search + ${file.accounts.length} account posts; ${counts.selected} picked by the digest, ${picks.length} not delivered before.`,
+    file.notices?.length ? `⚠ collection notices: ${file.notices.join('; ')}` : undefined,
+    pending.length ? `⚠ earlier briefs never marked sent: ${pending.map(r => r.runId).join(', ')} (their picks are included again if still selected)` : undefined,
+    '',
+    topicKeys.length ? '## By topic' : undefined,
+    ...topicKeys.flatMap(k => [`### ${k}`, ...bySection.get(k)!.map(p => formatPost(p))]),
+    accountKeys.length ? '\n## Watched accounts' : undefined,
+    ...accountKeys.flatMap(k => [`### ${k}`, ...bySection.get(k)!.map(p => formatPost(p))]),
+    picks.length === 0 ? 'Nothing new to deliver today.' : undefined,
+    '',
+    `After the brief is sent: botmux manager news posted ${runId}`,
+  ].filter(v => v !== undefined).join('\n');
+  print(args.flags.has('--json'), { ok: true, runId, date, counts, picks, notices: file.notices ?? [], pendingRuns: pending }, text);
+  return 0;
+}
+
+async function cmdSearch(store: NewsStore, args: Args): Promise<number> {
+  const query = args.positional.join(' ').trim();
+  if (!query) throw new Error('usage: botmux manager news search "<query>" [--live]');
+  const days = Number(flag(args, '--days') ?? 7);
+  const limit = Number(flag(args, '--limit') ?? 20);
+  const json = args.flags.has('--json');
+  if (args.flags.has('--live')) {
+    const project = projectDir(store);
+    const pyArgs = ['x_search.py', query, '--days', String(days), '--limit', String(limit), ...(args.flags.has('--latest') ? ['--latest'] : [])];
+    const res = await run(python(project), pyArgs, project, 3 * 60_000);
+    let body: { ok: boolean; error?: string; posts?: NewsPost[] };
+    try { body = JSON.parse(res.stdout); } catch { throw new Error(`live search failed (exit ${res.code}): ${res.stderr.trim().split('\n').pop() ?? ''}`); }
+    if (!body.ok) throw new Error(`live search failed: ${body.error}`);
+    const posts = body.posts ?? [];
+    store.ingestSearch(posts);
+    print(json, { ok: true, live: true, query, posts }, posts.length
+      ? `Live X results for "${query}" (last ${days}d, ${posts.length}):\n${posts.map(p => formatPost(p)).join('\n')}`
+      : `No live X results for "${query}" in the last ${days}d.`);
+    return 0;
+  }
+  const hits = store.search(query, { days, limit });
+  print(json, { ok: true, live: false, query, posts: hits }, hits.length
+    ? `Archive results for "${query}" (last ${days}d, ${hits.length}):\n${hits.map(p => `${formatPost(p)}${p.postedAt ? '\n  (already sent to the user)' : ''}`).join('\n')}`
+    : `Nothing in the archive for "${query}" in the last ${days}d — try --live to search X now.`);
+  return 0;
+}
+
+async function cmdRecent(store: NewsStore, args: Args): Promise<number> {
+  const hits = store.search('', {
+    days: Number(flag(args, '--days') ?? 1),
+    limit: Number(flag(args, '--limit') ?? 30),
+    topic: flag(args, '--topic'),
+    author: flag(args, '--author'),
+  });
+  print(args.flags.has('--json'), { ok: true, posts: hits }, hits.length ? hits.map(p => formatPost(p, 200)).join('\n') : 'Nothing archived for that window.');
+  return 0;
+}
+
+export async function cmdNews(args: Args, dataDir: string): Promise<number> {
+  const sub = args.positional.shift();
+  if (!sub || sub === 'help') { process.stdout.write(`${USAGE}\n`); return 0; }
+  const store = new NewsStore(defaultNewsPath(dataDir));
+  try {
+    switch (sub) {
+      case 'collect': return await cmdCollect(store, args);
+      case 'posted': {
+        const runId = args.positional[0];
+        if (!runId) throw new Error('usage: botmux manager news posted <run-id>');
+        const n = store.markPosted(runId, flag(args, '--message'));
+        print(args.flags.has('--json'), { ok: true, runId, delivered: n }, `marked ${n} tweets of ${runId} as delivered.`);
+        return 0;
+      }
+      case 'search': return await cmdSearch(store, args);
+      case 'recent': return await cmdRecent(store, args);
+      case 'status': {
+        const s = store.stats();
+        print(args.flags.has('--json'), { ok: true, project: projectDir(store), ...s },
+          `archive: ${s.tweets} tweets, ${s.runs} daily runs, ${s.posted} delivered\nproject: ${projectDir(store)}\nlast run: ${s.lastRun ? `${s.lastRun.runId} (${s.lastRun.postedAt ? 'brief sent' : 'brief NOT marked sent'})` : 'none'}`);
+        return 0;
+      }
+      case 'config': {
+        const dir = flag(args, '--project');
+        if (!dir) throw new Error('usage: botmux manager news config --project DIR');
+        store.setSetting('project', resolve(dir));
+        print(false, {}, `news project → ${resolve(dir)}`);
+        return 0;
+      }
+      default:
+        throw new Error(`unknown news subcommand: ${sub}\n\n${USAGE}`);
+    }
+  } finally { store.close(); }
+}

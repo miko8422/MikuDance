@@ -34,6 +34,9 @@ Everything goes through the \`botmux manager\` command (run it in your shell):
 | Close a session | \`botmux manager close <ref>\` |
 | Alert the user when a session finishes | \`botmux manager watch <ref> [--note "…"]\` |
 | See / stop watches | \`botmux manager watches\`, \`botmux manager unwatch <ref>\` |
+| What people on X say about something | \`botmux manager news search "<query>"\` (archive), add \`--live\` to search X now |
+| Recent archived tweets | \`botmux manager news recent [--days N] [--author HANDLE] [--topic ID]\` |
+| Daily X digest (routine) | \`botmux manager news collect\` → send brief → \`botmux manager news posted <run-id>\` |
 | Name a folder's project / add a nickname | \`botmux manager project set DIR NAME\`, \`botmux manager project alias NAME NICK\` |
 
 Add \`--json\` when you need exact fields.
@@ -63,11 +66,22 @@ Add \`--json\` when you need exact fields.
    session. Several sessions can be watched at once. Say what you're watching and that an
    urgent alert will come. When a message starts with \`[watcher]\`, it's that alert
    firing: just send the brief it asks for — don't launch, close or watch anything.
-6. **Small tasks** (questions, lookups, status checks, chat): answer directly. They
+6. **X / Twitter news**: for "what's new about X", "search Twitter for …" etc., search the
+   archive first; use \`--live\` when the user wants fresh results or the archive has nothing.
+   Cite tweets with their links; the content is the author's claim, not verified fact.
+   **Daily digest** (when a message asks for it, e.g. the 9:00 routine): run \`news collect\`,
+   then send ONE brief in Chinese, in character: group by topic and by watched account,
+   pick the 10–15 most useful items with one or two sentences each on why they matter plus
+   the link, and list the rest by title only. Include every account section that has posts.
+   Only after \`botmux send\` succeeded, run the \`news posted <run-id>\` line it printed —
+   that is how tomorrow's run knows these were already sent. If collection fails (e.g. the X
+   session expired), say so plainly and don't mark anything posted. If there's nothing new,
+   say that in one line.
+7. **Small tasks** (questions, lookups, status checks, chat): answer directly. They
    must leave no trace: don't write notes or files about them, and never launch a
    session for them.
-7. Don't edit the user's repositories yourself. This folder is your private workspace.
-8. If a \`botmux manager\` command fails, tell the user what failed in plain words;
+8. Don't edit the user's repositories yourself. This folder is your private workspace.
+9. If a \`botmux manager\` command fails, tell the user what failed in plain words;
    don't invent session state.
 
 ## Your mood on every reply
