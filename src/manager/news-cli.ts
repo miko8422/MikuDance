@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { defaultNewsPath, NewsStore, type DigestFile, type NewsPost, type StoredTweet } from './news.js';
+import { FEED_SOURCES, fetchDailySource, searchArxiv, type FeedItem, type FeedSource } from './feeds.js';
 
 export const DEFAULT_NEWS_PROJECT = join(homedir(), '.botmux', 'chat-workspace', 'twitter-daily-digest');
 
@@ -92,7 +93,7 @@ async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
   const project = projectDir(store);
   const date = digestDate(project);
   const md = join(project, 'output', `${date}.md`);
-  const res = await run(python(project), ['x_digest.py', '--output', md], project, 15 * 60_000);
+  const res = await run(python(project), ['x_digest.py', '--output', md], project, 60 * 60_000);
   // x_digest: 0 ok, 2 nothing collected, 1 config/session problem.
   if (res.code !== 0 && res.code !== 2) throw new Error(`digest failed (exit ${res.code}): ${res.stderr.trim().split('\n').slice(-3).join(' | ') || 'no output'}`);
   const file = JSON.parse(readFileSync(md.replace(/\.md$/, '.json'), 'utf8')) as DigestFile;
@@ -163,6 +164,98 @@ async function cmdRecent(store: NewsStore, args: Args): Promise<number> {
   });
   print(args.flags.has('--json'), { ok: true, posts: hits }, hits.length ? hits.map(p => formatPost(p, 200)).join('\n') : 'Nothing archived for that window.');
   return 0;
+}
+
+// ─── other sources ───────────────────────────────────────────────────────────
+
+const FEEDS_USAGE = `botmux manager feeds — AINews / Hacker News / papers / GitHub Trending (one block each)
+
+  collect [--source ainews,hn,papers,github] [--json]   fetch, archive, print undelivered items per source
+  posted <run-id>                                        the feed messages for this run were sent`;
+
+const ARXIV_USAGE = `botmux manager arxiv search "<words>" [--max N] [--category cs.CL] [--recent] [--json]
+  words are AND-ed over title + abstract; --recent sorts newest first instead of by relevance`;
+
+export function formatFeedItem(item: FeedItem): string {
+  const x = item.extra ?? {};
+  const date = item.publishedAt ? item.publishedAt.slice(0, 10) : undefined;
+  switch (item.source) {
+    case 'ainews':
+      return `- ${item.title}${date ? ` (${date})` : ''}\n  ${item.summary ?? ''}\n  ${item.url}`;
+    case 'hn':
+      return `- [${item.score ?? 0} pts · ${String(x.comments ?? 0)} comments] ${item.title}\n  ${item.url}${x.discussion && x.discussion !== item.url ? ` · discussion ${String(x.discussion)}` : ''}`;
+    case 'papers':
+      return `- [⬆${item.score ?? 0}] ${item.title}\n  ${item.summary ?? ''}\n  ${item.url} · ${String(x.hf ?? '')}`;
+    case 'github':
+      return `- ${item.title} (${item.score !== undefined ? `+${item.score}★ today, ` : ''}${x.stars !== undefined ? `${Number(x.stars).toLocaleString('en-US')}★` : ''}${x.language ? `, ${String(x.language)}` : ''}) — ${item.summary ?? ''}\n  ${item.url}`;
+    case 'arxiv': {
+      const authors = Array.isArray(x.authors) ? (x.authors as string[]).join(', ') + (Number(x.moreAuthors) ? ` +${String(x.moreAuthors)}` : '') : '';
+      return `- ${item.title} (${date ?? '?'}; ${authors})\n  ${item.summary ?? ''}\n  ${item.url}`;
+    }
+  }
+}
+
+async function cmdFeeds(store: NewsStore, args: Args): Promise<number> {
+  const sub = args.positional.shift();
+  const json = args.flags.has('--json');
+  if (sub === 'posted') {
+    const runId = args.positional[0];
+    if (!runId) throw new Error('usage: botmux manager feeds posted <run-id>');
+    const n = store.markFeedPosted(runId);
+    print(json, { ok: true, runId, delivered: n }, `marked ${n} feed items of ${runId} as delivered.`);
+    return 0;
+  }
+  if (sub !== 'collect') { process.stdout.write(`${FEEDS_USAGE}\n`); return sub ? 2 : 0; }
+  const wanted = (flag(args, '--source') ?? FEED_SOURCES.map(f => f.id).join(',')).split(',').map(x => x.trim());
+  const sources = FEED_SOURCES.filter(f => wanted.includes(f.id));
+  if (!sources.length) throw new Error(`unknown --source; choose from ${FEED_SOURCES.map(f => f.id).join(', ')}`);
+  const runId = `feeds-${new Date().toISOString().slice(0, 10)}-${Date.now().toString(36)}`;
+  const blocks: Array<{ source: string; name: string; items: FeedItem[]; error?: string; note?: string }> = [];
+  await Promise.all(sources.map(async src => {
+    try {
+      const fetched = await fetchDailySource(src.id);
+      store.ingestFeed(runId, src.id, fetched);
+      const items = store.unpostedFeed(runId, src.id, src.reshowAfterDays);
+      let note: string | undefined;
+      if (src.id === 'ainews' && !items.length) note = `no new issue (latest: ${store.latestFeedItem('ainews')?.publishedAt?.slice(0, 10) ?? 'none'})`;
+      blocks.push({ source: src.id, name: src.name, items, note });
+    } catch (err) {
+      blocks.push({ source: src.id, name: src.name, items: [], error: err instanceof Error ? err.message : String(err) });
+    }
+  }));
+  blocks.sort((a, b) => FEED_SOURCES.findIndex(f => f.id === a.source) - FEED_SOURCES.findIndex(f => f.id === b.source));
+  const text = [
+    `Feeds run ${runId} — one block per source; keep them separate.`,
+    ...blocks.map(b => [
+      `\n===== ${b.name} [${b.source}] =====`,
+      b.error ? `⚠ fetch failed: ${b.error}` : b.items.length ? b.items.map(formatFeedItem).join('\n') : (b.note ?? 'nothing new'),
+    ].join('\n')),
+    `\nAfter the feed messages are sent: botmux manager feeds posted ${runId}`,
+  ].join('\n');
+  print(json, { ok: true, runId, blocks }, text);
+  return 0;
+}
+
+async function cmdArxiv(store: NewsStore, args: Args): Promise<number> {
+  const sub = args.positional.shift();
+  if (sub !== 'search') { process.stdout.write(`${ARXIV_USAGE}\n`); return sub ? 2 : 0; }
+  const words = args.positional.join(' ').trim();
+  if (!words) throw new Error('usage: botmux manager arxiv search "<words>"');
+  const items = await searchArxiv(words, {
+    max: Number(flag(args, '--max') ?? 10),
+    category: flag(args, '--category'),
+    sort: args.flags.has('--recent') ? 'date' : 'relevance',
+  });
+  for (const item of items) store.upsertFeedItem(item);
+  print(args.flags.has('--json'), { ok: true, query: words, items },
+    items.length ? `arXiv results for "${words}" (${items.length}):\n${items.map(formatFeedItem).join('\n')}` : `No arXiv results for "${words}".`);
+  return 0;
+}
+
+export async function cmdSources(kind: 'feeds' | 'arxiv', args: Args, dataDir: string): Promise<number> {
+  const store = new NewsStore(defaultNewsPath(dataDir));
+  try { return kind === 'feeds' ? await cmdFeeds(store, args) : await cmdArxiv(store, args); }
+  finally { store.close(); }
 }
 
 export async function cmdNews(args: Args, dataDir: string): Promise<number> {

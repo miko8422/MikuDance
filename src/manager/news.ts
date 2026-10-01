@@ -5,6 +5,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../services/sqlite-compat.js';
+import type { FeedItem, FeedSource } from './feeds.js';
 
 export interface NewsPost {
   id: string;
@@ -65,6 +66,20 @@ CREATE TABLE IF NOT EXISTS run_items (
 );
 CREATE TABLE IF NOT EXISTS posted (tweet_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, posted_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS feed_items (
+  source TEXT NOT NULL, item_id TEXT NOT NULL,
+  title TEXT NOT NULL, url TEXT NOT NULL, summary TEXT, published_at TEXT, score REAL,
+  body TEXT NOT NULL, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+  PRIMARY KEY (source, item_id)
+);
+CREATE TABLE IF NOT EXISTS feed_run_items (
+  run_id TEXT NOT NULL, source TEXT NOT NULL, item_id TEXT NOT NULL, rank INTEGER NOT NULL,
+  PRIMARY KEY (run_id, source, item_id)
+);
+CREATE TABLE IF NOT EXISTS feed_posted (
+  source TEXT NOT NULL, item_id TEXT NOT NULL, run_id TEXT NOT NULL, posted_at INTEGER NOT NULL,
+  PRIMARY KEY (source, item_id)
+);
 `;
 
 export function defaultNewsPath(dataDir: string): string {
@@ -191,6 +206,60 @@ export class NewsStore {
     const rows = this.db.prepare(`SELECT t.*, p.posted_at FROM tweets t LEFT JOIN posted p ON p.tweet_id=t.tweet_id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY t.created_at DESC LIMIT ?`).all(...params, limit) as Array<Record<string, unknown>>;
     return rows.map(rowToTweet);
+  }
+
+  // ─── other sources (AINews / HN / papers / GitHub / arXiv) ─────────────────
+
+  upsertFeedItem(item: FeedItem, now = Date.now()): void {
+    this.db.prepare(`INSERT INTO feed_items(source, item_id, title, url, summary, published_at, score, body, first_seen_at, last_seen_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(source, item_id) DO UPDATE SET title=excluded.title, summary=excluded.summary, score=excluded.score,
+        body=excluded.body, last_seen_at=excluded.last_seen_at`)
+      .run(item.source, item.itemId, item.title, item.url, item.summary ?? null, item.publishedAt ?? null, item.score ?? null,
+        JSON.stringify(item), now, now);
+  }
+
+  /** Record one source's fetch as part of a feeds run (ranked as fetched). */
+  ingestFeed(runId: string, source: FeedSource, items: FeedItem[], now = Date.now()): void {
+    if (!this.db.prepare('SELECT 1 FROM runs WHERE run_id=?').get(runId)) {
+      this.db.prepare(`INSERT INTO runs(run_id, kind, label, created_at) VALUES(?, 'feeds', ?, ?)`).run(runId, new Date(now).toISOString().slice(0, 10), now);
+    }
+    items.forEach((item, rank) => {
+      this.upsertFeedItem(item, now);
+      this.db.prepare('INSERT OR IGNORE INTO feed_run_items(run_id, source, item_id, rank) VALUES(?,?,?,?)').run(runId, source, item.itemId, rank);
+    });
+  }
+
+  /** Items of this run/source not delivered yet (or delivered longer ago than `reshowAfterDays`). */
+  unpostedFeed(runId: string, source: FeedSource, reshowAfterDays?: number, now = Date.now()): FeedItem[] {
+    // Delivered items stay hidden, unless the source allows re-showing them
+    // after a window (a repo still trending a week later).
+    const cutoff = reshowAfterDays ? now - reshowAfterDays * 86_400_000 : undefined;
+    const rows = this.db.prepare(`SELECT f.body, p.posted_at FROM feed_run_items r
+        JOIN feed_items f ON f.source=r.source AND f.item_id=r.item_id
+        LEFT JOIN feed_posted p ON p.source=r.source AND p.item_id=r.item_id
+      WHERE r.run_id=? AND r.source=? ORDER BY r.rank`).all(runId, source) as Array<{ body: string; posted_at: number | null }>;
+    return rows.filter(r => r.posted_at === null || (cutoff !== undefined && r.posted_at < cutoff)).map(r => JSON.parse(r.body) as FeedItem);
+  }
+
+  /** The feed messages for this run were sent: every item it listed is delivered. */
+  markFeedPosted(runId: string, source?: FeedSource, now = Date.now()): number {
+    const rows = (source
+      ? this.db.prepare('SELECT source, item_id FROM feed_run_items WHERE run_id=? AND source=?').all(runId, source)
+      : this.db.prepare('SELECT source, item_id FROM feed_run_items WHERE run_id=?').all(runId)) as Array<{ source: string; item_id: string }>;
+    if (!rows.length && !this.db.prepare('SELECT 1 FROM runs WHERE run_id=?').get(runId)) throw new Error(`unknown run ${runId}`);
+    for (const r of rows) {
+      this.db.prepare(`INSERT INTO feed_posted(source, item_id, run_id, posted_at) VALUES(?,?,?,?)
+        ON CONFLICT(source, item_id) DO UPDATE SET run_id=excluded.run_id, posted_at=excluded.posted_at`).run(r.source, r.item_id, runId, now);
+    }
+    if (!source) this.db.prepare('UPDATE runs SET posted_at=? WHERE run_id=?').run(now, runId);
+    return rows.length;
+  }
+
+  /** Latest archived item of a source (e.g. the newest AINews issue). */
+  latestFeedItem(source: FeedSource): FeedItem | undefined {
+    const r = this.db.prepare('SELECT body FROM feed_items WHERE source=? ORDER BY published_at DESC LIMIT 1').get(source) as { body?: string } | undefined;
+    return r?.body ? JSON.parse(r.body) as FeedItem : undefined;
   }
 
   stats(): { tweets: number; runs: number; posted: number; lastRun?: { runId: string; label: string; postedAt?: number } } {

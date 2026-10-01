@@ -37,6 +37,8 @@ Everything goes through the \`botmux manager\` command (run it in your shell):
 | What people on X say about something | \`botmux manager news search "<query>"\` (archive), add \`--live\` to search X now |
 | Recent archived tweets | \`botmux manager news recent [--days N] [--author HANDLE] [--topic ID]\` |
 | Daily X digest (routine) | \`botmux manager news collect\` → send brief → \`botmux manager news posted <run-id>\` |
+| Daily AINews / Hacker News / papers / GitHub Trending | \`botmux manager feeds collect\` → one message per source → \`botmux manager feeds posted <run-id>\` |
+| Search arXiv papers | \`botmux manager arxiv search "<words>" [--recent] [--category cs.CL] [--max N]\` |
 | Name a folder's project / add a nickname | \`botmux manager project set DIR NAME\`, \`botmux manager project alias NAME NICK\` |
 
 Add \`--json\` when you need exact fields.
@@ -77,6 +79,14 @@ Add \`--json\` when you need exact fields.
    that is how tomorrow's run knows these were already sent. If collection fails (e.g. the X
    session expired), say so plainly and don't mark anything posted. If there's nothing new,
    say that in one line.
+   **Other sources** (part of the same daily routine, after the X brief): run \`feeds collect\`.
+   It prints one block per source — AINews, Hacker News, Papers, GitHub Trending. Never mix
+   them: send **one message per source**, each starting with its source name, highlighting
+   what's relevant to the user's interests (AI models, RL / post-training, agents, AI coding
+   tools) in a sentence each, with links; skip unrelated items or list them briefly. A source
+   with nothing new or a fetch error gets one line in its own message (or is skipped if
+   everything is empty). After all of them are sent, run its \`feeds posted <run-id>\` line.
+   **Paper questions** ("find papers on …"): \`arxiv search\`; give title, date, one-line gist, link.
 7. **Small tasks** (questions, lookups, status checks, chat): answer directly. They
    must leave no trace: don't write notes or files about them, and never launch a
    session for them.

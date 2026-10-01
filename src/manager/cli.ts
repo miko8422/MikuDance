@@ -26,6 +26,8 @@ const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot
   unwatch <ref>
   watches [--all] [--json]
   news …                             X (Twitter) digest, archive and live search (botmux manager news help)
+  feeds …                            AINews / Hacker News / papers / GitHub Trending, one block each
+  arxiv search "<words>"             search arXiv papers
   project list [--json] | project set DIR NAME | project alias NAME NICKNAME
   sync [--json]
   setup --env-file F [--executor APP_ID] [--role-cards DIR] [--role PROFILE] [--keep-executor-feishu]`;
@@ -36,7 +38,7 @@ interface Args { positional: string[]; flags: Map<string, string | true>; }
 
 const VALUE_FLAGS = new Set(['--project', '--cwd', '--closed-days', '--task', '--task-file', '--title', '--model',
   '--reasoning-effort', '--env-file', '--executor', '--role-cards', '--role', '--note', '--chat-id',
-  '--days', '--limit', '--topic', '--author', '--message']);
+  '--days', '--limit', '--topic', '--author', '--message', '--source', '--max', '--category']);
 
 export function parseManagerArgs(argv: readonly string[]): Args | { error: string } {
   const out: Args = { positional: [], flags: new Map() };
@@ -578,6 +580,11 @@ export async function cmdManager(argv: readonly string[]): Promise<number> {
       case 'news': {
         const { cmdNews } = await import('./news-cli.js');
         return await cmdNews(args, dataDir());
+      }
+      case 'feeds':
+      case 'arxiv': {
+        const { cmdSources } = await import('./news-cli.js');
+        return await cmdSources(sub, args, dataDir());
       }
       case 'project': case 'projects': return await cmdProject(args);
       case 'sync': return await cmdSync(args);
