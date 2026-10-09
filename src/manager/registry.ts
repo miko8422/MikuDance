@@ -17,6 +17,8 @@ export interface RegistrySession {
   title?: string;
   originalTask?: string;
   launchedBy?: string;
+  /** Team member the session belongs to (unset: not launched through the manager). */
+  ownerUser?: string;
   alive: boolean;
   runtime?: string;
   createdAt?: number;
@@ -49,6 +51,8 @@ export interface Watch {
   firedAt?: number;
   firedKind?: WatchFireKind;
   delivery?: string;
+  /** Team member who set the watch (receives the alert). */
+  userId?: string;
 }
 
 function rowToWatch(r: Record<string, unknown>): Watch {
@@ -64,10 +68,13 @@ function rowToWatch(r: Record<string, unknown>): Watch {
     firedAt: num(r.fired_at),
     firedKind: str(r.fired_kind) as WatchFireKind | undefined,
     delivery: str(r.delivery),
+    userId: str(r.user_id),
   };
 }
 
 export interface ListFilter {
+  /** Only sessions owned by this team member. */
+  owner?: string;
   project?: string;
   cwd?: string;
   alive?: boolean;
@@ -147,6 +154,7 @@ function rowToSession(r: Record<string, unknown>): RegistrySession {
     title: str(r.title),
     originalTask: str(r.original_task),
     launchedBy: str(r.launched_by),
+    ownerUser: str(r.owner_user),
     alive: Number(r.alive) === 1,
     runtime: str(r.runtime),
     createdAt: num(r.created_at),
@@ -170,6 +178,10 @@ export class ManagerRegistry {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = openDatabaseSyncOrThrow(path);
     this.db.exec(SCHEMA);
+    // Multi-user columns (added after v1; ignore "duplicate column").
+    for (const ddl of ['ALTER TABLE sessions ADD COLUMN owner_user TEXT', 'ALTER TABLE watches ADD COLUMN user_id TEXT']) {
+      try { this.db.exec(ddl); } catch { /* already migrated */ }
+    }
   }
 
   close(): void { this.db.close(); }
@@ -216,16 +228,17 @@ export class ManagerRegistry {
     return exact?.project;
   }
 
-  listProjects(): Array<{ project: string; aliases: string[]; folders: string[]; alive: number; closed: number; lastActivityAt?: number }> {
+  listProjects(owner?: string): Array<{ project: string; aliases: string[]; folders: string[]; alive: number; closed: number; lastActivityAt?: number }> {
+    const scope = owner ? ' AND owner_user=?' : '';
     const rows = this.db.prepare(`SELECT project,
         SUM(CASE WHEN alive=1 THEN 1 ELSE 0 END) AS alive,
         SUM(CASE WHEN alive=0 THEN 1 ELSE 0 END) AS closed,
         MAX(last_activity_at) AS last
-      FROM sessions WHERE project IS NOT NULL AND missing=0 GROUP BY project ORDER BY last DESC`).all() as Array<Record<string, unknown>>;
+      FROM sessions WHERE project IS NOT NULL AND missing=0${scope} GROUP BY project ORDER BY last DESC`).all(...(owner ? [owner] : [])) as Array<Record<string, unknown>>;
     return rows.map(r => {
       const project = String(r.project);
       const aliases = (this.db.prepare('SELECT alias FROM project_aliases WHERE project=? ORDER BY alias').all(project) as Array<{ alias: string }>).map(a => a.alias);
-      const folders = (this.db.prepare('SELECT DISTINCT cwd FROM sessions WHERE project=? AND cwd IS NOT NULL ORDER BY cwd').all(project) as Array<{ cwd: string }>).map(f => f.cwd);
+      const folders = (this.db.prepare(`SELECT DISTINCT cwd FROM sessions WHERE project=? AND cwd IS NOT NULL${scope} ORDER BY cwd`).all(project, ...(owner ? [owner] : [])) as Array<{ cwd: string }>).map(f => f.cwd);
       return { project, aliases, folders, alive: Number(r.alive), closed: Number(r.closed), lastActivityAt: num(r.last) };
     });
   }
@@ -233,7 +246,7 @@ export class ManagerRegistry {
   // ─── sessions ──────────────────────────────────────────────────────────────
 
   /** Record a session the manager just launched, before the first digest sees it. */
-  recordLaunch(input: { sessionId: string; larkAppId: string; cliId?: string; cwd: string; title?: string; task: string; launchedBy: string; now?: number }): void {
+  recordLaunch(input: { sessionId: string; larkAppId: string; cliId?: string; cwd: string; title?: string; task: string; launchedBy: string; ownerUser?: string; now?: number }): void {
     const now = input.now ?? Date.now();
     const { project } = this.resolveProject(input.cwd);
     this.db.prepare(`INSERT INTO sessions(session_id, lark_app_id, cli_id, cwd, project, title, original_task, launched_by,
@@ -243,6 +256,7 @@ export class ManagerRegistry {
         title=COALESCE(excluded.title, sessions.title)`)
       .run(input.sessionId, input.larkAppId, input.cliId ?? null, resolve(input.cwd), project, input.title ?? null,
         input.task, input.launchedBy, now, now, input.task, now, now);
+    if (input.ownerUser) this.db.prepare('UPDATE sessions SET owner_user=? WHERE session_id=?').run(input.ownerUser, input.sessionId);
   }
 
   /**
@@ -318,6 +332,10 @@ export class ManagerRegistry {
   list(filter: ListFilter = {}): RegistrySession[] {
     const where: string[] = ['missing=0'];
     const params: unknown[] = [];
+    if (filter.owner) {
+      where.push('owner_user=?');
+      params.push(filter.owner);
+    }
     if (filter.project) {
       const canonical = this.canonicalProject(filter.project) ?? filter.project;
       where.push('lower(project)=lower(?)');
@@ -344,12 +362,13 @@ export class ManagerRegistry {
 
   /** One active watch per session: re-watching refreshes the note and the
    *  baseline (only turns finished after this moment count). */
-  addWatch(input: { watchId: string; sessionId: string; managerAppId: string; chatId: string; note?: string; now?: number }): Watch {
+  addWatch(input: { watchId: string; sessionId: string; managerAppId: string; chatId: string; note?: string; userId?: string; now?: number }): Watch {
     const now = input.now ?? Date.now();
     const baseline = this.get(input.sessionId)?.latestReplyAt ?? 0;
     this.db.prepare(`UPDATE watches SET status='cancelled' WHERE session_id=? AND status='active'`).run(input.sessionId);
     this.db.prepare(`INSERT INTO watches(watch_id, session_id, manager_app_id, chat_id, note, created_at, baseline_reply_at, status)
       VALUES(?,?,?,?,?,?,?,'active')`).run(input.watchId, input.sessionId, input.managerAppId, input.chatId, input.note ?? null, now, baseline);
+    if (input.userId) this.db.prepare('UPDATE watches SET user_id=? WHERE watch_id=?').run(input.userId, input.watchId);
     return this.listWatches('active').find(w => w.watchId === input.watchId)!;
   }
 
@@ -376,17 +395,20 @@ export class ManagerRegistry {
 
   /** Resolve a user/agent reference: session-id prefix, else a unique
    *  title/task substring among recent sessions. */
-  find(ref: string): { match?: RegistrySession; candidates: RegistrySession[] } {
+  find(ref: string, owner?: string): { match?: RegistrySession; candidates: RegistrySession[] } {
     const key = ref.trim();
     if (!key) return { candidates: [] };
+    // When scoped to a user, other users' sessions are invisible.
+    const scope = owner ? ' AND owner_user=?' : '';
+    const scopeArgs = owner ? [owner] : [];
     if (/^[0-9a-f-]{6,}$/i.test(key)) {
-      const rows = (this.db.prepare('SELECT * FROM sessions WHERE session_id LIKE ? ORDER BY alive DESC LIMIT 10').all(`${key.toLowerCase()}%`) as Array<Record<string, unknown>>).map(rowToSession);
+      const rows = (this.db.prepare(`SELECT * FROM sessions WHERE session_id LIKE ?${scope} ORDER BY alive DESC LIMIT 10`).all(`${key.toLowerCase()}%`, ...scopeArgs) as Array<Record<string, unknown>>).map(rowToSession);
       if (rows.length === 1) return { match: rows[0], candidates: rows };
       if (rows.length > 1) return { candidates: rows };
     }
     const like = `%${key.toLowerCase()}%`;
-    const rows = (this.db.prepare(`SELECT * FROM sessions WHERE missing=0 AND (lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(original_task,'')) LIKE ?)
-      ORDER BY alive DESC, COALESCE(last_activity_at, 0) DESC LIMIT 10`).all(like, like) as Array<Record<string, unknown>>).map(rowToSession);
+    const rows = (this.db.prepare(`SELECT * FROM sessions WHERE missing=0 AND (lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(original_task,'')) LIKE ?)${scope}
+      ORDER BY alive DESC, COALESCE(last_activity_at, 0) DESC LIMIT 10`).all(like, like, ...scopeArgs) as Array<Record<string, unknown>>).map(rowToSession);
     const alive = rows.filter(r => r.alive);
     if (alive.length === 1) return { match: alive[0], candidates: rows };
     if (rows.length === 1) return { match: rows[0], candidates: rows };

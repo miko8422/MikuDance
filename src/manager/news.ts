@@ -76,6 +76,14 @@ CREATE TABLE IF NOT EXISTS feed_run_items (
   run_id TEXT NOT NULL, source TEXT NOT NULL, item_id TEXT NOT NULL, rank INTEGER NOT NULL,
   PRIMARY KEY (run_id, source, item_id)
 );
+CREATE TABLE IF NOT EXISTS user_posted (
+  user_id TEXT NOT NULL, tweet_id TEXT NOT NULL, run_id TEXT NOT NULL, posted_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, tweet_id)
+);
+CREATE TABLE IF NOT EXISTS user_feed_posted (
+  user_id TEXT NOT NULL, source TEXT NOT NULL, item_id TEXT NOT NULL, run_id TEXT NOT NULL, posted_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, source, item_id)
+);
 CREATE TABLE IF NOT EXISTS feed_posted (
   source TEXT NOT NULL, item_id TEXT NOT NULL, run_id TEXT NOT NULL, posted_at INTEGER NOT NULL,
   PRIMARY KEY (source, item_id)
@@ -260,6 +268,48 @@ export class NewsStore {
   latestFeedItem(source: FeedSource): FeedItem | undefined {
     const r = this.db.prepare('SELECT body FROM feed_items WHERE source=? ORDER BY published_at DESC LIMIT 1').get(source) as { body?: string } | undefined;
     return r?.body ? JSON.parse(r.body) as FeedItem : undefined;
+  }
+
+  // ─── per-user delivery (multi-user daily briefs) ────────────────────────────
+
+  /** Selected tweets of a run this user hasn't been sent yet. */
+  unpostedForUser(runId: string, userId: string): Array<StoredTweet & { section: string }> {
+    const rows = this.db.prepare(`SELECT t.*, i.section, NULL AS posted_at FROM run_items i
+        JOIN tweets t ON t.tweet_id=i.tweet_id
+      WHERE i.run_id=? AND i.selected=1
+        AND NOT EXISTS (SELECT 1 FROM user_posted p WHERE p.user_id=? AND p.tweet_id=i.tweet_id)
+      ORDER BY i.section, t.created_at DESC`).all(runId, userId) as Array<Record<string, unknown>>;
+    return rows.map(r => ({ ...rowToTweet(r), section: String(r.section) }));
+  }
+
+  markPostedForUser(runId: string, userId: string, tweetIds: string[], now = Date.now()): number {
+    let n = 0;
+    for (const id of tweetIds) n += Number(this.db.prepare('INSERT OR IGNORE INTO user_posted(user_id, tweet_id, run_id, posted_at) VALUES(?,?,?,?)').run(userId, id, runId, now).changes);
+    return n;
+  }
+
+  /** Items of this feeds run/source this user hasn't been sent (or only longer ago than `reshowAfterDays`). */
+  unpostedFeedForUser(runId: string, source: FeedSource, userId: string, reshowAfterDays?: number, now = Date.now()): FeedItem[] {
+    const cutoff = reshowAfterDays ? now - reshowAfterDays * 86_400_000 : undefined;
+    const rows = this.db.prepare(`SELECT f.body, p.posted_at FROM feed_run_items r
+        JOIN feed_items f ON f.source=r.source AND f.item_id=r.item_id
+        LEFT JOIN user_feed_posted p ON p.user_id=? AND p.source=r.source AND p.item_id=r.item_id
+      WHERE r.run_id=? AND r.source=? ORDER BY r.rank`).all(userId, runId, source) as Array<{ body: string; posted_at: number | null }>;
+    return rows.filter(r => r.posted_at === null || (cutoff !== undefined && r.posted_at < cutoff)).map(r => JSON.parse(r.body) as FeedItem);
+  }
+
+  markFeedPostedForUser(runId: string, userId: string, items: Array<Pick<FeedItem, 'source' | 'itemId'>>, now = Date.now()): number {
+    for (const i of items) {
+      this.db.prepare(`INSERT INTO user_feed_posted(user_id, source, item_id, run_id, posted_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(user_id, source, item_id) DO UPDATE SET run_id=excluded.run_id, posted_at=excluded.posted_at`).run(userId, i.source, i.itemId, runId, now);
+    }
+    return items.length;
+  }
+
+  /** Latest run of a kind created after `sinceMs` (shared daily collection). */
+  latestRun(kind: 'daily' | 'feeds', sinceMs: number): { runId: string; createdAt: number } | undefined {
+    const r = this.db.prepare('SELECT run_id, created_at FROM runs WHERE kind=? AND created_at>=? ORDER BY created_at DESC LIMIT 1').get(kind, sinceMs) as Record<string, unknown> | undefined;
+    return r ? { runId: String(r.run_id), createdAt: Number(r.created_at) } : undefined;
   }
 
   stats(): { tweets: number; runs: number; posted: number; lastRun?: { runId: string; label: string; postedAt?: number } } {

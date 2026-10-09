@@ -12,6 +12,12 @@ import type { TriggerRequest, TriggerResponse } from '../services/trigger-types.
 import { defaultRegistryPath, isDirectory, ManagerRegistry, type RegistrySession } from './registry.js';
 import { syncRegistry, type DaemonSyncResult } from './sync.js';
 import { renderManagerAgentsMd } from './agents-md.js';
+import { realpathSync } from 'node:fs';
+import { isInsideRoots, isValidUserId, UserStore, type ManagerUser } from './users.js';
+import { MemoryStore, MEMORY_TOPICS, renderMemory } from './memory.js';
+import { EpochStore } from './lifecycle.js';
+import { RoutineStore, DIGEST_BLOCKS, parseHhMm } from './routines.js';
+import { writeUserFolder } from './workspace.js';
 import { isValidRoleProfileId, listRoleProfileEntries, listRoleProfiles, writeRoleProfileEntry } from '../services/role-profile-store.js';
 
 const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot's tool)
@@ -30,6 +36,12 @@ const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot
   arxiv search "<words>"             search arXiv papers
   project list [--json] | project set DIR NAME | project alias NAME NICKNAME
   sync [--json]
+  me                                  who you are here: workspace, persona, daily brief
+  memory list | add "<fact>" [--topic T] | forget <id|words>
+  digest status | run | set [--time HH:MM] [--blocks x,ainews,hn,papers,github] [--on|--off]
+  users list | add <id> --contact C [--name N] [--admin] [--roots A,B] | show | remove <id> --yes
+        | suspend | activate | role <id> admin|member | roots <id> --add DIR|--remove DIR | persona <id> <profile>
+  (from a host terminal you act as admin; --as <user> acts for a user, --all shows everyone's)
   setup --env-file F [--executor APP_ID] [--role-cards DIR] [--role PROFILE] [--keep-executor-feishu]`;
 
 // ─── args ────────────────────────────────────────────────────────────────────
@@ -38,7 +50,8 @@ interface Args { positional: string[]; flags: Map<string, string | true>; }
 
 const VALUE_FLAGS = new Set(['--project', '--cwd', '--closed-days', '--task', '--task-file', '--title', '--model',
   '--reasoning-effort', '--env-file', '--executor', '--role-cards', '--role', '--note', '--chat-id',
-  '--days', '--limit', '--topic', '--author', '--message', '--source', '--max', '--category']);
+  '--days', '--limit', '--topic', '--author', '--message', '--source', '--max', '--category',
+  '--contact', '--name', '--roots', '--as', '--time', '--blocks', '--add', '--remove']);
 
 export function parseManagerArgs(argv: readonly string[]): Args | { error: string } {
   const out: Args = { positional: [], flags: new Map() };
@@ -181,23 +194,90 @@ function print(json: boolean, value: unknown, text: string): void {
   process.stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
 }
 
-function resolveRef(registry: ManagerRegistry, ref: string | undefined): RegistrySession {
+function resolveRef(registry: ManagerRegistry, ref: string | undefined, owner?: string): RegistrySession {
   if (!ref) throw new Error('missing session reference');
-  const { match, candidates } = registry.find(ref);
+  const { match, candidates } = registry.find(ref, owner);
   if (match) return match;
   if (candidates.length === 0) throw new Error(`no session matches "${ref}"`);
   throw new Error(`"${ref}" is ambiguous:\n${candidates.map(sessionLine).join('\n')}`);
 }
 
+// ─── caller (multi-user scoping) ────────────────────────────────────────────
+
+interface Caller {
+  /** The team member this command acts for (ManagerBot chat, or --as). */
+  user?: ManagerUser;
+  /** May see / manage everything. */
+  admin: boolean;
+  /** Restrict to `user`'s own sessions, watches and settings. */
+  scoped: boolean;
+}
+
+function openUsers(): UserStore { return new UserStore(defaultRegistryPath(dataDir())); }
+
+/**
+ * Who is calling. A ManagerBot session is identified by its DM chat, which is
+ * bound to exactly one registered user. A plain host terminal acts as admin
+ * (optionally `--as <user>`). Any other botmux session (e.g. a coding session)
+ * is refused, so one user's session can't inspect or steer another's.
+ */
+export function resolveCaller(args: Args, users: UserStore, env: NodeJS.ProcessEnv = process.env): Caller {
+  const bots = (() => { try { return readBots(); } catch { return []; } })();
+  const mgr = managerBot(bots);
+  const inManager = !!mgr && env.BOTMUX_LARK_APP_ID === mgr.larkAppId && !!env.BOTMUX_CHAT_ID;
+  if (inManager) {
+    const user = users.byChat(env.BOTMUX_CHAT_ID!);
+    if (!user) throw new Error('this ManagerBot chat is not linked to a registered user');
+    const admin = user.role === 'admin';
+    return { user, admin, scoped: !(admin && args.flags.has('--all')) };
+  }
+  if (env.BOTMUX_SESSION_ID) throw new Error('botmux manager can only be used from ManagerBot or a host terminal');
+  const as = flag(args, '--as');
+  if (as) {
+    const user = users.get(as);
+    if (!user) throw new Error(`unknown user ${as}`);
+    return { user, admin: true, scoped: true };
+  }
+  return { admin: true, scoped: false };
+}
+
+function ownerOf(c: Caller): string | undefined { return c.scoped ? c.user?.userId : undefined; }
+
+function needUser(c: Caller): ManagerUser {
+  if (!c.user) throw new Error('this needs a user: run it from ManagerBot, or pass --as <user>');
+  return c.user;
+}
+
+function needAdmin(c: Caller): void {
+  if (!c.admin) throw new Error('admins only');
+}
+
+/** Re-render a user's ManagerBot folder (instructions, memory, persona). */
+function refreshUserFolder(user: ManagerUser): void {
+  const path = defaultRegistryPath(dataDir());
+  const memory = new MemoryStore(path);
+  const epochs = new EpochStore(path);
+  try {
+    writeUserFolder(user, { dataDir: dataDir(), managerAppId: managerBot(readBots())?.larkAppId, memory, epochs });
+  } finally { memory.close(); epochs.close(); }
+}
+
+async function withCaller<T>(args: Args, fn: (c: Caller, registry: ManagerRegistry, users: UserStore) => Promise<T>): Promise<T> {
+  const users = openUsers();
+  const registry = openRegistry();
+  try { return await fn(resolveCaller(args, users), registry, users); }
+  finally { registry.close(); users.close(); }
+}
+
 // ─── commands ────────────────────────────────────────────────────────────────
 
 async function cmdList(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
     const synced = await syncRegistry(registry, dataDir());
     const days = Number(flag(args, '--closed-days') ?? 7);
     const cwd = flag(args, '--cwd');
     const sessions = registry.list({
+      owner: ownerOf(caller),
       project: flag(args, '--project'),
       cwd: cwd ? resolve(expandHome(cwd)) : undefined,
       alive: args.flags.has('--alive') ? true : undefined,
@@ -206,20 +286,19 @@ async function cmdList(args: Args): Promise<number> {
     const note = syncNote(synced);
     print(args.flags.has('--json'), { ok: true, sync: synced, sessions }, [renderGrouped(sessions), note].filter(Boolean).join('\n\n'));
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdShow(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
     const synced = await syncRegistry(registry, dataDir());
-    const s = resolveRef(registry, args.positional[0]);
+    const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     const text = [
       `${s.alive ? '●' : '○'} ${s.title || '(untitled)'}  [${s.alive ? s.runtime ?? 'alive' : 'closed'}]`,
       `session: ${s.sessionId}  bot: ${s.larkAppId}  cli: ${s.cliId ?? '?'}`,
       `project: ${s.project ?? '?'}  folder: ${s.cwd ?? '?'}`,
       `started: ${s.createdAt ? new Date(s.createdAt).toISOString() : '?'}  last activity: ${ago(s.lastActivityAt)}${s.closedAt ? `  closed: ${ago(s.closedAt)}` : ''}`,
-      s.launchedBy ? `launched by: ${s.launchedBy}` : undefined,
+      s.ownerUser ? `owner: ${s.ownerUser}` : undefined,
       s.originalTask ? `\noriginal task:\n${s.originalTask}` : undefined,
       s.latestRequest ? `\nlatest request (${ago(s.latestRequestAt)}):\n${s.latestRequest}` : undefined,
       s.latestReply ? `\nlatest reply (${ago(s.latestReplyAt)}):\n${oneLine(s.latestReply, 1200)}` : undefined,
@@ -229,7 +308,7 @@ async function cmdShow(args: Args): Promise<number> {
     ].filter(Boolean).join('\n');
     print(args.flags.has('--json'), { ok: true, session: s }, text);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 function expandHome(p: string): string {
@@ -279,11 +358,17 @@ async function cmdLaunch(args: Args): Promise<number> {
 
   const bots = readBots();
   const executor = daemonFor(executorId(bots));
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
+    // A user's sessions may only run inside that user's workspace folders.
+    if (caller.user) {
+      const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+      if (!isInsideRoots(real(cwd), caller.user.roots.map(real))) {
+        throw new Error(`${cwd} is outside ${caller.user.name}'s workspace (${caller.user.roots.join(', ') || 'none'}); ask an admin to add it`);
+      }
+    }
     await syncRegistry(registry, dataDir());
     const { project } = registry.resolveProject(cwd);
-    const aliveHere = registry.list({ cwd, alive: true });
+    const aliveHere = registry.list({ cwd, alive: true, owner: ownerOf(caller) });
     // Guard against an accidental double launch (e.g. a retried command).
     const duplicate = aliveHere.find(s => s.originalTask === task && s.createdAt && Date.now() - s.createdAt < 10 * 60_000);
     if (duplicate && !args.flags.has('--again')) {
@@ -300,7 +385,8 @@ async function cmdLaunch(args: Args): Promise<number> {
     const headlessId = String(created.body.headlessId);
     registry.recordLaunch({
       sessionId, larkAppId: executor.larkAppId, cliId: executor.cliId, cwd, title, task,
-      launchedBy: process.env.BOTMUX_SESSION_ID ? `manager:${process.env.BOTMUX_SESSION_ID}` : 'cli',
+      launchedBy: caller.user ? `user:${caller.user.userId}` : 'cli',
+      ownerUser: caller.user?.userId,
     });
     const trigger = await ipc(executor, 'POST', '/api/trigger', buildTrigger(executor, sessionId, headlessId, task, title, {
       model: flag(args, '--model'), reasoningEffort: flag(args, '--reasoning-effort'),
@@ -321,27 +407,25 @@ async function cmdLaunch(args: Args): Promise<number> {
     ].join('\n');
     print(json, { ok: true, sessionId, project, cwd, title, terminalUrl: link.url, linkError: link.error, aliveInFolder: others }, text);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdLink(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
     await syncRegistry(registry, dataDir());
-    const s = resolveRef(registry, args.positional[0]);
+    const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) throw new Error(`session ${s.sessionId.slice(0, 8)} is closed; it has no terminal`);
     const link = await terminalLink(daemonFor(s.larkAppId), s.sessionId, 30_000);
     if (!link.url) throw new Error(`no terminal link for ${s.sessionId.slice(0, 8)}: ${link.error}`);
     print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId, terminalUrl: link.url }, `web terminal for ${s.sessionId.slice(0, 8)} "${s.title ?? ''}": ${link.url}`);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdClose(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
     await syncRegistry(registry, dataDir());
-    const s = resolveRef(registry, args.positional[0]);
+    const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) {
       print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId, alreadyClosed: true }, `${s.sessionId.slice(0, 8)} is already closed.`);
       return 0;
@@ -351,61 +435,57 @@ async function cmdClose(args: Args): Promise<number> {
     registry.markClosed(s.sessionId);
     print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId }, `closed ${s.sessionId.slice(0, 8)} "${s.title ?? ''}".`);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdWatch(args: Args): Promise<number> {
-  const bots = readBots();
-  const mgr = managerBot(bots);
+  const mgr = managerBot(readBots());
   if (!mgr) throw new Error('no manager bot configured (manager: true in bots.json)');
-  const chatId = flag(args, '--chat-id') ?? (process.env.BOTMUX_LARK_APP_ID === mgr.larkAppId ? process.env.BOTMUX_CHAT_ID : undefined);
-  if (!chatId || !/^oc_[A-Za-z0-9_-]+$/.test(chatId)) throw new Error('run this from manager_bot\'s chat, or pass --chat-id oc_… (the chat to alert)');
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
+    const user = needUser(caller);
+    if (!user.dmChatId) throw new Error(`${user.name} has not messaged ManagerBot yet, so there is no chat to alert`);
     await syncRegistry(registry, dataDir());
-    const s = resolveRef(registry, args.positional[0]);
+    const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) throw new Error(`session ${s.sessionId.slice(0, 8)} is already closed`);
-    registry.addWatch({ watchId: randomUUID(), sessionId: s.sessionId, managerAppId: mgr.larkAppId, chatId, note: flag(args, '--note') });
+    registry.addWatch({ watchId: randomUUID(), sessionId: s.sessionId, managerAppId: mgr.larkAppId, chatId: user.dmChatId, note: flag(args, '--note'), userId: user.userId });
     const now = s.runtime === 'working' || s.runtime === 'starting' || s.runtime === 'analyzing'
       ? 'it is working now'
       : `it is ${s.runtime ?? 'idle'} now — the alert fires after its next finished turn`;
     print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId, runtime: s.runtime },
-      `👁 watching ${s.sessionId.slice(0, 8)} "${s.title ?? ''}" (${now}). You'll get an urgent alert when it finishes, closes, or needs the user.`);
+      `👁 watching ${s.sessionId.slice(0, 8)} "${s.title ?? ''}" (${now}). ${user.name} will get an urgent alert when it finishes, closes, or needs them.`);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdUnwatch(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
-    const s = resolveRef(registry, args.positional[0]);
+  return withCaller(args, async (caller, registry) => {
+    const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     const n = registry.cancelWatch(s.sessionId);
     print(args.flags.has('--json'), { ok: true, cancelled: n }, n ? `stopped watching ${s.sessionId.slice(0, 8)}.` : `${s.sessionId.slice(0, 8)} was not being watched.`);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdWatches(args: Args): Promise<number> {
-  const registry = openRegistry();
-  try {
-    const watches = registry.listWatches(args.flags.has('--all') ? undefined : 'active');
+  return withCaller(args, async (caller, registry) => {
+    const owner = ownerOf(caller);
+    const watches = registry.listWatches(args.flags.has('--all') ? undefined : 'active').filter(w => !owner || w.userId === owner);
     const text = watches.length === 0 ? 'No active watches.' : watches.map(w => {
       const s = registry.get(w.sessionId);
-      const head = `${w.status === 'active' ? '👁' : w.status === 'fired' ? '🔔' : '·'} ${w.sessionId.slice(0, 8)} "${s?.title ?? ''}" — ${w.status}${w.firedKind ? ` (${w.firedKind}, ${ago(w.firedAt)})` : ` since ${ago(w.createdAt)}`}`;
+      const head = `${w.status === 'active' ? '👁' : w.status === 'fired' ? '🔔' : '·'} ${w.sessionId.slice(0, 8)} "${s?.title ?? ''}" — ${w.status}${w.firedKind ? ` (${w.firedKind}, ${ago(w.firedAt)})` : ` since ${ago(w.createdAt)}`}${owner ? '' : ` [${w.userId ?? '?'}]`}`;
       return [head, w.note ? `   note: ${w.note}` : undefined, w.delivery ? `   delivery: ${w.delivery}` : undefined].filter(Boolean).join('\n');
     }).join('\n');
     print(args.flags.has('--json'), { ok: true, watches }, text);
     return 0;
-  } finally { registry.close(); }
+  });
 }
 
 async function cmdProject(args: Args): Promise<number> {
   const sub = args.positional[0] ?? 'list';
-  const registry = openRegistry();
-  try {
+  return withCaller(args, async (caller, registry) => {
     if (sub === 'list') {
       await syncRegistry(registry, dataDir());
-      const projects = registry.listProjects();
+      const projects = registry.listProjects(ownerOf(caller));
       const text = projects.length === 0 ? 'No projects yet.' : projects.map(p =>
         `📁 ${p.project}${p.aliases.length ? ` (aka ${p.aliases.join(', ')})` : ''} — ${p.alive} alive, ${p.closed} closed, last activity ${ago(p.lastActivityAt)}\n${p.folders.map(f => `    ${f}`).join('\n')}`).join('\n');
       print(args.flags.has('--json'), { ok: true, projects }, text);
@@ -426,7 +506,157 @@ async function cmdProject(args: Args): Promise<number> {
       return 0;
     }
     throw new Error(`unknown project subcommand: ${sub}`);
-  } finally { registry.close(); }
+  });
+}
+
+// ─── users / me / memory / digest / persona ─────────────────────────────────
+
+function userLine(u: ManagerUser): string {
+  const digest = u.settings.digest;
+  return [
+    `${u.status === 'active' ? '●' : '○'} ${u.userId} (${u.name}) — ${u.role}${u.status === 'suspended' ? ', suspended' : ''}, team ${u.team}`,
+    `   contact: ${u.contact}${u.dmChatId ? `  dm: ${u.dmChatId}` : '  (has not messaged ManagerBot yet)'}`,
+    `   workspace: ${u.roots.join(', ') || '(none)'}`,
+    `   persona: ${u.settings.persona ?? '(bot default)'}  daily brief: ${digest?.enabled ? `on at ${digest.time} [${digest.blocks.join(', ')}]` : 'off'}`,
+  ].join('\n');
+}
+
+async function cmdUsers(args: Args): Promise<number> {
+  const sub = args.positional.shift() ?? 'list';
+  const json = args.flags.has('--json');
+  return withCaller(args, async (caller, _registry, users) => {
+    needAdmin(caller);
+    if (sub === 'list') {
+      const all = users.list();
+      print(json, { ok: true, users: all }, all.length ? all.map(userLine).join('\n') : 'No users yet. Add one: botmux manager users add <id> --contact <email|phone|on_…>');
+      return 0;
+    }
+    const id = args.positional[0];
+    if (!id) throw new Error(`usage: botmux manager users ${sub} <user-id> …`);
+    if (sub === 'add') {
+      const contact = flag(args, '--contact');
+      if (!contact) throw new Error('--contact <email|phone|on_…|ou_…> is required');
+      if (!isValidUserId(id)) throw new Error('user id: lowercase letters, digits, _ or -, 2–32 chars, starting with a letter');
+      const roots = flag(args, '--roots')?.split(',').map(r => resolve(expandHome(r.trim()))).filter(Boolean);
+      const user = users.add({ userId: id, name: flag(args, '--name'), contact, role: args.flags.has('--admin') ? 'admin' : 'member', roots });
+      refreshUserFolder(user);
+      print(json, { ok: true, user }, `added\n${userLine(user)}\nThey can now DM ManagerBot; their first message links their chat.`);
+      return 0;
+    }
+    const user = users.get(id);
+    if (!user) throw new Error(`unknown user ${id}`);
+    let next = user;
+    if (sub === 'show') { print(json, { ok: true, user }, userLine(user)); return 0; }
+    else if (sub === 'remove') {
+      if (!args.flags.has('--yes')) throw new Error(`this removes ${id}'s registration (their memory and history stay on disk); re-run with --yes`);
+      users.remove(id);
+      print(json, { ok: true }, `removed ${id}. Their ManagerBot chat is refused from now on.`);
+      return 0;
+    }
+    else if (sub === 'suspend') next = users.update(id, { status: 'suspended' });
+    else if (sub === 'activate') next = users.update(id, { status: 'active' });
+    else if (sub === 'role') {
+      const role = args.positional[1];
+      if (role !== 'admin' && role !== 'member') throw new Error('usage: botmux manager users role <id> admin|member');
+      next = users.update(id, { role });
+    } else if (sub === 'roots') {
+      const add = flag(args, '--add'); const remove = flag(args, '--remove');
+      if (!add && !remove) throw new Error('usage: botmux manager users roots <id> --add DIR | --remove DIR');
+      let roots = [...user.roots];
+      if (add) roots = [...new Set([...roots, resolve(expandHome(add))])];
+      if (remove) roots = roots.filter(r => r !== resolve(expandHome(remove)));
+      next = users.update(id, { roots });
+    } else if (sub === 'persona') {
+      const profile = args.positional[1];
+      if (!profile) throw new Error('usage: botmux manager users persona <id> <role-profile>');
+      next = users.update(id, { settings: { ...user.settings, persona: profile === 'default' ? undefined : profile } });
+    } else throw new Error(`unknown users subcommand: ${sub}`);
+    refreshUserFolder(next);
+    print(json, { ok: true, user: next }, userLine(next));
+    return 0;
+  });
+}
+
+async function cmdMe(args: Args): Promise<number> {
+  return withCaller(args, async (caller) => {
+    const user = needUser(caller);
+    const memory = new MemoryStore(defaultRegistryPath(dataDir()));
+    try {
+      print(args.flags.has('--json'), { ok: true, user, memories: memory.list(user.userId).length },
+        `${userLine(user)}\n   memories: ${memory.list(user.userId).length}`);
+    } finally { memory.close(); }
+    return 0;
+  });
+}
+
+async function cmdMemory(args: Args): Promise<number> {
+  const sub = args.positional.shift() ?? 'list';
+  return withCaller(args, async (caller) => {
+    const user = needUser(caller);
+    const memory = new MemoryStore(defaultRegistryPath(dataDir()));
+    try {
+      const json = args.flags.has('--json');
+      if (sub === 'list') {
+        const topic = flag(args, '--topic');
+        const entries = memory.list(user.userId, topic && (MEMORY_TOPICS as readonly string[]).includes(topic) ? topic as never : undefined);
+        print(json, { ok: true, memories: entries }, renderMemory(entries));
+        return 0;
+      }
+      if (sub === 'add') {
+        const text = args.positional.join(' ').trim();
+        if (!text) throw new Error('usage: botmux manager memory add "<fact>" [--topic ' + MEMORY_TOPICS.join('|') + ']');
+        const entry = memory.add(user.userId, flag(args, '--topic') ?? 'about', text, 'user');
+        refreshUserFolder(user);
+        print(json, { ok: true, memory: entry }, `remembered [${entry.memId}] (${entry.topic}): ${entry.text}`);
+        return 0;
+      }
+      if (sub === 'forget') {
+        const ref = args.positional.join(' ').trim();
+        if (!ref) throw new Error('usage: botmux manager memory forget <id or words>');
+        const n = memory.forget(user.userId, ref);
+        refreshUserFolder(user);
+        print(json, { ok: true, forgotten: n }, n ? `forgot ${n} memor${n === 1 ? 'y' : 'ies'}.` : `nothing matched "${ref}".`);
+        return 0;
+      }
+      throw new Error(`unknown memory subcommand: ${sub}`);
+    } finally { memory.close(); }
+  });
+}
+
+async function cmdDigest(args: Args): Promise<number> {
+  const sub = args.positional.shift() ?? 'status';
+  return withCaller(args, async (caller, _registry, users) => {
+    const user = needUser(caller);
+    const routines = new RoutineStore(defaultRegistryPath(dataDir()));
+    try {
+      const json = args.flags.has('--json');
+      if (sub === 'run') {
+        if (!user.dmChatId) throw new Error(`${user.name} has not messaged ManagerBot yet`);
+        routines.request(user.userId, 'digest');
+        print(json, { ok: true }, 'queued: the brief will arrive in a few minutes, as separate messages.');
+        return 0;
+      }
+      if (sub === 'set') {
+        const cur = user.settings.digest ?? { enabled: false, time: '09:00', blocks: [...DIGEST_BLOCKS] };
+        const time = flag(args, '--time') ?? cur.time;
+        parseHhMm(time);
+        const blocks = flag(args, '--blocks')?.split(',').map(b => b.trim()).filter(Boolean) ?? cur.blocks;
+        const bad = blocks.filter(b => !(DIGEST_BLOCKS as readonly string[]).includes(b));
+        if (bad.length) throw new Error(`unknown block(s): ${bad.join(', ')}; choose from ${DIGEST_BLOCKS.join(', ')}`);
+        const enabled = args.flags.has('--off') ? false : args.flags.has('--on') ? true : cur.enabled;
+        const next = users.update(user.userId, { settings: { ...user.settings, digest: { enabled, time, blocks } } });
+        print(json, { ok: true, digest: next.settings.digest }, `daily brief ${enabled ? `on at ${time}` : 'off'} — blocks: ${blocks.join(', ')}`);
+        return 0;
+      }
+      const recent = routines.recent(user.userId);
+      const d = user.settings.digest;
+      print(json, { ok: true, digest: d, recent }, [
+        `daily brief: ${d?.enabled ? `on at ${d.time} [${d.blocks.join(', ')}]` : 'off'}`,
+        ...recent.map(r => `   ${new Date(r.at).toISOString().slice(0, 16)} ${r.runKey} ${r.status}${r.detail ? ` — ${r.detail}` : ''}`),
+      ].join('\n'));
+      return 0;
+    } finally { routines.close(); }
+  });
 }
 
 async function cmdSync(args: Args): Promise<number> {
@@ -587,6 +817,10 @@ export async function cmdManager(argv: readonly string[]): Promise<number> {
         return await cmdSources(sub, args, dataDir());
       }
       case 'project': case 'projects': return await cmdProject(args);
+      case 'users': return await cmdUsers(args);
+      case 'me': return await cmdMe(args);
+      case 'memory': return await cmdMemory(args);
+      case 'digest': return await cmdDigest(args);
       case 'sync': return await cmdSync(args);
       case 'setup': return await cmdSetup(args);
       default:

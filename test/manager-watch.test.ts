@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ManagerRegistry } from '../src/manager/registry.js';
-import { deliverFiredWatch, dueWatches, findSentMessage, watchBriefInstruction, type WatchDeliveryDeps } from '../src/manager/watch.js';
+import { deliverFiredWatch, dueWatches, watchBriefPrompt, type WatchDeliveryDeps } from '../src/manager/watch.js';
 import type { SessionDigest } from '../src/manager/digest.js';
 
 const dirs: string[] = [];
@@ -34,8 +34,8 @@ describe('manager watches', () => {
     expect(registry.markWatchFired('w1', 'done')).toBe(true);
     expect(registry.markWatchFired('w1', 'done')).toBe(false);
     expect(due()).toHaveLength(0);
-    expect(watchBriefInstruction(fired[0]!)).toContain('[watcher]');
-    expect(watchBriefInstruction(fired[0]!)).toContain('ping me');
+    expect(watchBriefPrompt(fired[0]!, 'You are Natsume.')).toContain('You are Natsume.');
+    expect(watchBriefPrompt(fired[0]!, '')).toContain('ping me');
     registry.close();
   });
 
@@ -56,58 +56,41 @@ describe('manager watches', () => {
     registry.close();
   });
 
-  it('finds the brief the manager sent, preferring the trigger turn', () => {
-    const { root } = fixture();
-    const dir = join(root, 'turn-sends'); mkdirSync(dir);
-    writeFileSync(join(dir, 'm1.jsonl'), [
-      JSON.stringify({ sentAtMs: 10, messageId: 'om_old' }),
-      JSON.stringify({ sentAtMs: 200, messageId: 'om_other', turnId: 'u1' }),
-      JSON.stringify({ sentAtMs: 210, messageId: 'om_brief', turnId: 'trg_1' }),
-    ].join('\n'));
-    expect(findSentMessage(root, 'm1', 100, 'trg_1')).toBe('om_brief');
-    expect(findSentMessage(root, 'm1', 100)).toBe('om_other');
-    expect(findSentMessage(root, 'm1', 1000)).toBeUndefined();
-  });
-
-  function deps(root: string, over: Partial<WatchDeliveryDeps>) {
+  function deps(over: Partial<WatchDeliveryDeps>) {
     const calls: string[] = [];
-    let clock = 100;
     const d: WatchDeliveryDeps = {
-      dataDir: root, managerAppId: 'cli_mgr', ownerOpenId: 'ou_me',
-      trigger: async () => ({ ok: true, sessionId: 'm1', triggerId: 'trg_1' }),
-      sendOwnerText: async (_o, text) => { calls.push(`text:${text.split('\n')[0]}`); return 'om_fallback'; },
+      runAgent: async () => JSON.stringify({ markdown: '**登录修复完成**，测试全绿。', emoji: 'done' }),
+      cwd: '/tmp', persona: 'Natsume', recipientOpenId: 'ou_alice',
+      post: async (md) => { calls.push(`post:${md.split('\n')[0]}`); return 'om_1'; },
+      react: async (id, e) => { calls.push(`react:${id}:${e}`); },
       urgent: async (id, ids) => { calls.push(`urgent:${id}:${ids.join(',')}`); },
-      sleep: async ms => { clock += ms; },
-      now: () => clock,
       log: () => {},
       ...over,
     };
     return { d, calls };
   }
 
-  it('buzzes the manager brief when it arrives', async () => {
-    const { root, cwd, registry } = fixture();
-    registry.applyDigest('cli_exec', [digest({ workingDir: cwd, title: 'Login fix', runtime: 'idle', latestReplyAt: 9, latestReplyText: 'all green' })]);
-    registry.addWatch({ watchId: 'w1', sessionId: 's1', managerAppId: 'cli_mgr', chatId: 'oc_x', now: 1 });
-    mkdirSync(join(root, 'turn-sends'));
-    writeFileSync(join(root, 'turn-sends', 'm1.jsonl'), `${JSON.stringify({ sentAtMs: 150, messageId: 'om_brief', turnId: 'trg_1' })}\n`);
-    const { d, calls } = deps(root, {});
+  it('posts an in-character brief outside the conversation and buzzes the watcher', async () => {
+    const { cwd, registry } = fixture();
+    registry.applyDigest('cli_exec', [digest({ workingDir: cwd, title: 'Login fix', runtime: 'idle' })]);
+    registry.addWatch({ watchId: 'w1', sessionId: 's1', managerAppId: 'cli_mgr', chatId: 'oc_alice', userId: 'alice' });
+    const { d, calls } = deps({});
     const f = { watch: registry.listWatches('active')[0]!, kind: 'done' as const, session: registry.get('s1') };
-    expect(await deliverFiredWatch(registry, f, d)).toBe('brief om_brief, buzzed');
-    expect(calls).toEqual(['urgent:om_brief:ou_me']);
-    expect(registry.listWatches().find(w => w.watchId === 'w1')?.delivery).toBe('brief om_brief, buzzed');
+    expect(f.watch.userId).toBe('alice');
+    expect(await deliverFiredWatch(registry, f, d)).toBe('brief om_1, buzzed');
+    expect(calls).toEqual(['post:**登录修复完成**，测试全绿。', 'react:om_1:DONE', 'urgent:om_1:ou_alice']);
     registry.close();
   });
 
-  it('falls back to a direct notice when the manager cannot be woken', async () => {
-    const { root, cwd, registry } = fixture();
+  it('falls back to a plain notice when the brief job fails', async () => {
+    const { cwd, registry } = fixture();
     registry.applyDigest('cli_exec', [digest({ workingDir: cwd, title: 'Login fix', runtime: 'idle' })]);
     registry.addWatch({ watchId: 'w1', sessionId: 's1', managerAppId: 'cli_mgr', chatId: 'oc_x' });
-    const { d, calls } = deps(root, { trigger: async () => ({ ok: false, error: 'boom' }) });
+    const { d, calls } = deps({ runAgent: async () => { throw new Error('boom'); } });
     const f = { watch: registry.listWatches('active')[0]!, kind: 'done' as const, session: registry.get('s1') };
     const outcome = await deliverFiredWatch(registry, f, d);
-    expect(outcome).toContain('fallback om_fallback (boom), buzzed');
-    expect(calls).toEqual(['text:🔔 Login fix 已完成', 'urgent:om_fallback:ou_me']);
+    expect(outcome).toBe('fallback om_1 (boom), buzzed');
+    expect(calls).toEqual(['post:🔔 Login fix 已完成', 'urgent:om_1:ou_alice']);
     registry.close();
   });
 });

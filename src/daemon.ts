@@ -21347,7 +21347,56 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
 
 export const __testOnly_notifyOrdinaryIngressFailure = notifyOrdinaryIngressFailure;
 
+/**
+ * manager_bot (multi-user): only registered team members get a ManagerBot DM
+ * session, and each one's DM is bound to their own ManagerBot folder (rules,
+ * memory, handoff) before the session spawns. Other bots / chat types pass.
+ */
+async function managerDmGate(data: any, ctx: RoutingContext): Promise<boolean> {
+  let cfg;
+  try { cfg = getBot(ctx.larkAppId).config; } catch { return true; }
+  if (cfg.manager !== true || ctx.chatType !== 'p2p') return true;
+  if (data?.sender?.sender_type && data.sender.sender_type !== 'user') return true;
+  const { UserStore } = await import('./manager/users.js');
+  const { MemoryStore } = await import('./manager/memory.js');
+  const { EpochStore } = await import('./manager/lifecycle.js');
+  const { defaultRegistryPath } = await import('./manager/registry.js');
+  const { managerIngress } = await import('./manager/ingress.js');
+  const { writeUserFolder } = await import('./manager/workspace.js');
+  const { bindOncall } = await import('./services/oncall-store.js');
+  const dbPath = defaultRegistryPath(config.session.dataDir);
+  const users = new UserStore(dbPath);
+  const memory = new MemoryStore(dbPath);
+  const epochs = new EpochStore(dbPath);
+  try {
+    const result = await managerIngress(
+      { unionId: data?.sender?.sender_id?.union_id, openId: data?.sender?.sender_id?.open_id },
+      ctx.chatId,
+      {
+        users,
+        resolveContacts: async (contacts) => (await resolveAllowedUsersWithMap(ctx.larkAppId, contacts)).map,
+        currentBinding: (chatId) => findOncallChat(ctx.larkAppId, chatId)?.workingDir,
+        bindChat: async (chatId, folder) => {
+          const r = await bindOncall(ctx.larkAppId, chatId, folder);
+          if (!r.ok) throw new Error(`could not bind ManagerBot DM to ${folder}: ${r.reason}`);
+        },
+        prepareFolder: (user) => writeUserFolder(user, { dataDir: config.session.dataDir, managerAppId: ctx.larkAppId, memory, epochs }),
+        notify: async (text) => { await replyMessage(ctx.larkAppId, ctx.messageId, JSON.stringify({ text }), 'text'); },
+        now: Date.now,
+      },
+    );
+    if (!result.allowed) logger.info(`[manager] refused ${result.reason} DM in ${ctx.chatId}`);
+    return result.allowed;
+  } catch (err) {
+    logger.warn(`[manager] DM gate failed: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  } finally {
+    users.close(); memory.close(); epochs.close();
+  }
+}
+
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
+  if (!(await managerDmGate(data, ctx))) return;
   ctx.ingressAdmission ??= { admitted: false };
   if (getBot(ctx.larkAppId).config.codexInstancePool) {
     const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.anchor}`;
@@ -23600,6 +23649,7 @@ async function handleThreadReply(
   // before entering it so two same-anchor deliveries can never invert while
   // quota/resource/sender preparation awaits. Synthetic keys share the same
   // lock registry without occupying or mutating an active-session slot.
+  if (!(await managerDmGate(data, ctx))) return;
   const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.runtimeRoutingAnchor ?? ctx.anchor}`;
   ctx.ingressAdmission ??= { admitted: false };
   return withActiveSessionKeyLock(
@@ -27956,60 +28006,123 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
     // Build the dispatcher now for authorization replay, but start it only
     // after restore has published every durable route owner.
-    // manager_bot: keep the fleet session registry fresh so closes/deletes are
-    // captured even when nobody asks, and fire session watchers. Other bots
-    // only serve their digest.
+    // manager_bot (multi-user): every 30 s keep the session registry fresh,
+    // fire session watchers, run each user's ManagerBot session lifecycle
+    // (rotation + memory curation) and their daily routines. Other bots only
+    // serve their digest.
     if (cfg.manager === true) {
+      const appId = cfg.larkAppId;
+      const dataDir = config.session.dataDir;
+      const mgr = await (async () => {
+        const { ManagerRegistry, defaultRegistryPath } = await import('./manager/registry.js');
+        const { UserStore, userFolder } = await import('./manager/users.js');
+        const { MemoryStore } = await import('./manager/memory.js');
+        const { EpochStore } = await import('./manager/lifecycle.js');
+        const { RoutineStore, routinesTick, personaText } = await import('./manager/routines.js');
+        const { NewsStore, defaultNewsPath } = await import('./manager/news.js');
+        const { collectXDigest, collectFeeds } = await import('./manager/news-cli.js');
+        const { syncRegistry } = await import('./manager/sync.js');
+        const { dueWatches, deliverFiredWatch } = await import('./manager/watch.js');
+        const { lifecycleTick } = await import('./manager/rotation.js');
+        const { runAgentJob } = await import('./manager/agent-runner.js');
+        const { writeUserFolder } = await import('./manager/workspace.js');
+        const { fetchDaemonIpc } = await import('./core/daemon-ipc-auth.js');
+        const { findOnlineDaemon } = await import('./utils/daemon-discovery.js');
+        const { urgentMessage } = await import('./im/lark/client.js');
+        const { composeRowFromActive } = await import('./core/dashboard-rows.js');
+        const path = defaultRegistryPath(dataDir);
+        // Long-lived handles: curation / brief jobs outlive a single tick.
+        const stores = {
+          registry: new ManagerRegistry(path), users: new UserStore(path), memory: new MemoryStore(path),
+          epochs: new EpochStore(path), routines: new RoutineStore(path), news: new NewsStore(defaultNewsPath(dataDir)),
+        };
+        const card = (markdown: string) => JSON.stringify({ config: { wide_screen_mode: true }, elements: [{ tag: 'markdown', content: markdown }] });
+        const post = (chatId: string, markdown: string) => sendMessage(appId, chatId, card(markdown), 'interactive');
+        const react = async (messageId: string, emoji: string) => { await addReaction(appId, messageId, emoji); };
+        const BUSY = new Set(['working', 'analyzing', 'starting']);
+        // Sessions in a registered user's DM chat (matched by chat id in the
+        // lifecycle; chatType is unreliable: trigger-created sessions say 'group').
+        const liveDs = () => [...activeSessions.values()].filter(ds => ds.larkAppId === appId && ds.session.status === 'active');
+        const isBusy = (ds: (typeof activeSessions extends Map<string, infer V> ? V : never)) => {
+          try { return BUSY.has(String(composeRowFromActive(ds).status)); } catch { return true; }
+        };
+        return {
+          ...stores, userFolder, routinesTick, personaText, collectXDigest, collectFeeds, syncRegistry, dueWatches,
+          deliverFiredWatch, lifecycleTick, runAgentJob, writeUserFolder, fetchDaemonIpc, findOnlineDaemon, urgentMessage,
+          post, react, liveDs, isBusy,
+        };
+      })();
+      const log = (m: string) => logger.info(m);
+      const writeFolder = (user: Parameters<typeof mgr.writeUserFolder>[0]) => mgr.writeUserFolder(user, { dataDir, managerAppId: appId, memory: mgr.memory, epochs: mgr.epochs });
       let ticking = false;
       const tick = async () => {
         if (ticking) return;
         ticking = true;
-        const { ManagerRegistry, defaultRegistryPath } = await import('./manager/registry.js');
-        const { syncRegistry } = await import('./manager/sync.js');
-        const { dueWatches, deliverFiredWatch } = await import('./manager/watch.js');
-        const { fetchDaemonIpc } = await import('./core/daemon-ipc-auth.js');
-        const { findOnlineDaemon } = await import('./utils/daemon-discovery.js');
-        const { urgentMessage } = await import('./im/lark/client.js');
-        const registryPath = defaultRegistryPath(config.session.dataDir);
-        const registry = new ManagerRegistry(registryPath);
         try {
-          const results = await syncRegistry(registry, config.session.dataDir);
+          const results = await mgr.syncRegistry(mgr.registry, dataDir);
           const failed = results.filter(r => !r.ok);
           if (failed.length) logger.warn(`[manager] registry sync: ${failed.map(f => `${f.larkAppId}: ${f.error}`).join('; ')}`);
-          const fired = dueWatches(registry.listWatches('active'), id => registry.get(id))
-            .filter(f => f.watch.managerAppId === cfg.larkAppId && registry.markWatchFired(f.watch.watchId, f.kind));
-          // Each delivery waits minutes for the brief; run it detached with its
-          // own DB handle so syncing and other watches keep going.
+
+          // Watchers: brief written outside the conversation, buzzed to whoever set the watch.
+          const fired = mgr.dueWatches(mgr.registry.listWatches('active'), id => mgr.registry.get(id))
+            .filter(f => f.watch.managerAppId === appId && mgr.registry.markWatchFired(f.watch.watchId, f.kind));
           for (const f of fired) {
-            const own = new ManagerRegistry(registryPath);
-            void deliverFiredWatch(own, f, {
-              dataDir: config.session.dataDir,
-              managerAppId: cfg.larkAppId,
-              ownerOpenId: getOwnerOpenId(cfg.larkAppId),
-              trigger: async (body) => {
-                const self = findOnlineDaemon(cfg.larkAppId, config.session.dataDir);
-                if (!self) return { ok: false, error: 'manager daemon not registered' };
-                const r = await fetchDaemonIpc(self.ipcPort, '/api/trigger', {
-                  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-                });
-                const b = await r.json().catch(() => ({})) as { ok?: boolean; triggerId?: string; error?: string; target?: { sessionId?: string } };
-                return { ok: !!b.ok, sessionId: b.target?.sessionId, triggerId: b.triggerId, error: b.error ?? (b.ok ? undefined : `HTTP ${r.status}`) };
-              },
-              sendOwnerText: (openId, text) => sendUserMessage(cfg.larkAppId, openId, JSON.stringify({ text }), 'text'),
-              urgent: (messageId, openIds) => urgentMessage(cfg.larkAppId, messageId, openIds, 'app'),
-              sleep: ms => new Promise(res => setTimeout(res, ms)),
-              now: Date.now,
-              log: message => logger.info(message),
-            }).catch(err => logger.warn(`[manager] watch ${f.watch.watchId} delivery failed: ${err instanceof Error ? err.message : String(err)}`))
-              .finally(() => own.close());
+            const user = f.watch.userId ? mgr.users.get(f.watch.userId) : mgr.users.byChat(f.watch.chatId);
+            void mgr.deliverFiredWatch(mgr.registry, f, {
+              runAgent: mgr.runAgentJob,
+              cwd: user ? mgr.userFolder(user) : dataDir,
+              persona: mgr.personaText(dataDir, appId, f.watch.chatId),
+              recipientOpenId: user?.openId ?? getOwnerOpenId(appId),
+              post: markdown => mgr.post(f.watch.chatId, markdown),
+              react: mgr.react,
+              urgent: (messageId, openIds) => mgr.urgentMessage(appId, messageId, openIds, 'app'),
+              log,
+            }).catch(err => logger.warn(`[manager] watch ${f.watch.watchId} delivery failed: ${err instanceof Error ? err.message : String(err)}`));
           }
+
+          // ManagerBot session lifecycles, one independent epoch per user.
+          const live = mgr.liveDs().map(ds => ({
+            sessionId: ds.session.sessionId,
+            chatId: ds.chatId,
+            createdAt: Date.parse(ds.session.createdAt) || ds.spawnedAt,
+            busy: mgr.isBusy(ds),
+          }));
+          for (const job of mgr.lifecycleTick(live, {
+            dataDir, users: mgr.users, memory: mgr.memory, epochs: mgr.epochs, runAgent: mgr.runAgentJob,
+            writeFolder,
+            closeSession: async (sessionId) => {
+              const self = mgr.findOnlineDaemon(appId, dataDir);
+              if (!self) return false;
+              const r = await mgr.fetchDaemonIpc(self.ipcPort, `/api/sessions/${encodeURIComponent(sessionId)}/close`, {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+              });
+              const b = await r.json().catch(() => ({})) as { ok?: boolean };
+              return !!b.ok;
+            },
+            isBusy: (sessionId) => {
+              const ds = mgr.liveDs().find(d => d.session.sessionId === sessionId);
+              return ds ? mgr.isBusy(ds) : false;
+            },
+            now: Date.now, log,
+          })) void job;
+
+          // Daily briefs etc., outside every conversation.
+          for (const job of mgr.routinesTick({
+            dataDir, users: mgr.users, news: mgr.news, routines: mgr.routines, runAgent: mgr.runAgentJob,
+            persona: user => mgr.personaText(dataDir, appId, user.dmChatId),
+            post: (user, markdown) => mgr.post(user.dmChatId!, markdown),
+            react: mgr.react,
+            collectX: () => mgr.collectXDigest(mgr.news),
+            collectFeeds: () => mgr.collectFeeds(mgr.news),
+            now: Date.now, log,
+          })) void job;
         } finally {
-          registry.close();
           ticking = false;
         }
       };
-      const timer = setInterval(() => { void tick().catch(err => { logger.warn(`[manager] registry tick failed: ${err instanceof Error ? err.message : String(err)}`); }); }, 30_000);
+      const timer = setInterval(() => { void tick().catch(err => { logger.warn(`[manager] tick failed: ${err instanceof Error ? err.message : String(err)}`); }); }, 30_000);
       timer.unref();
+      logger.info(`[manager] multi-user loop started (${mgr.users.list().length} users)`);
     }
     const botEventHandlers: EventHandlers = {
       handleCardAction: (data, appId) => withBotTurnAdmission(

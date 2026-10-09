@@ -89,7 +89,8 @@ export function formatPost(p: NewsPost | StoredTweet, textMax = 280): string {
   return lines.join('\n');
 }
 
-async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
+/** Run the X digest collector once and archive it as a daily run. */
+export async function collectXDigest(store: NewsStore): Promise<{ runId: string; date: string; file: DigestFile; counts: { total: number; selected: number } }> {
   const project = projectDir(store);
   const date = digestDate(project);
   const md = join(project, 'output', `${date}.md`);
@@ -99,15 +100,25 @@ async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
   const file = JSON.parse(readFileSync(md.replace(/\.md$/, '.json'), 'utf8')) as DigestFile;
   const runId = `daily-${date}-${Date.now().toString(36)}`;
   const counts = store.ingestDigest(runId, date, file);
-  const picks = store.unposted(runId);
-  const pending = store.pendingRuns(runId);
-  const names = topicNames(project);
+  return { runId, date, file, counts };
+}
 
-  const bySection = new Map<string, typeof picks>();
+/** Group picks by topic name / watched account (the order a brief uses). */
+export function groupPicks(store: NewsStore, picks: Array<StoredTweet & { section: string }>): Map<string, Array<StoredTweet & { section: string }>> {
+  const names = topicNames(projectDir(store));
+  const bySection = new Map<string, Array<StoredTweet & { section: string }>>();
   for (const p of picks) {
     const key = p.section === 'accounts' ? `@${p.author}` : names.get(p.matched_topics?.[0] ?? '') ?? (p.matched_topics?.[0] || 'other');
     bySection.set(key, [...(bySection.get(key) ?? []), p]);
   }
+  return bySection;
+}
+
+async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
+  const { runId, date, file, counts } = await collectXDigest(store);
+  const picks = store.unposted(runId);
+  const pending = store.pendingRuns(runId);
+  const bySection = groupPicks(store, picks);
   const topicKeys = [...bySection.keys()].filter(k => !k.startsWith('@'));
   const accountKeys = [...bySection.keys()].filter(k => k.startsWith('@'));
   const text = [
@@ -195,6 +206,19 @@ export function formatFeedItem(item: FeedItem): string {
   }
 }
 
+/** Fetch the daily feeds once and archive them as one run; per-source errors don't stop the others. */
+export async function collectFeeds(store: NewsStore, sources: Array<Exclude<FeedSource, 'arxiv'>> = FEED_SOURCES.map(f => f.id)): Promise<{ runId: string; errors: Partial<Record<string, string>> }> {
+  const runId = `feeds-${new Date().toISOString().slice(0, 10)}-${Date.now().toString(36)}`;
+  const errors: Partial<Record<string, string>> = {};
+  await Promise.all(sources.map(async source => {
+    try { store.ingestFeed(runId, source, await fetchDailySource(source)); }
+    catch (err) { errors[source] = err instanceof Error ? err.message : String(err); }
+  }));
+  // Make sure the run exists even if every source failed.
+  store.ingestFeed(runId, sources[0]!, []);
+  return { runId, errors };
+}
+
 async function cmdFeeds(store: NewsStore, args: Args): Promise<number> {
   const sub = args.positional.shift();
   const json = args.flags.has('--json');
@@ -209,21 +233,13 @@ async function cmdFeeds(store: NewsStore, args: Args): Promise<number> {
   const wanted = (flag(args, '--source') ?? FEED_SOURCES.map(f => f.id).join(',')).split(',').map(x => x.trim());
   const sources = FEED_SOURCES.filter(f => wanted.includes(f.id));
   if (!sources.length) throw new Error(`unknown --source; choose from ${FEED_SOURCES.map(f => f.id).join(', ')}`);
-  const runId = `feeds-${new Date().toISOString().slice(0, 10)}-${Date.now().toString(36)}`;
-  const blocks: Array<{ source: string; name: string; items: FeedItem[]; error?: string; note?: string }> = [];
-  await Promise.all(sources.map(async src => {
-    try {
-      const fetched = await fetchDailySource(src.id);
-      store.ingestFeed(runId, src.id, fetched);
-      const items = store.unpostedFeed(runId, src.id, src.reshowAfterDays);
-      let note: string | undefined;
-      if (src.id === 'ainews' && !items.length) note = `no new issue (latest: ${store.latestFeedItem('ainews')?.publishedAt?.slice(0, 10) ?? 'none'})`;
-      blocks.push({ source: src.id, name: src.name, items, note });
-    } catch (err) {
-      blocks.push({ source: src.id, name: src.name, items: [], error: err instanceof Error ? err.message : String(err) });
-    }
-  }));
-  blocks.sort((a, b) => FEED_SOURCES.findIndex(f => f.id === a.source) - FEED_SOURCES.findIndex(f => f.id === b.source));
+  const { runId, errors } = await collectFeeds(store, sources.map(f => f.id));
+  const blocks = sources.map(src => {
+    const items = errors[src.id] ? [] : store.unpostedFeed(runId, src.id, src.reshowAfterDays);
+    const note = src.id === 'ainews' && !items.length && !errors[src.id]
+      ? `no new issue (latest: ${store.latestFeedItem('ainews')?.publishedAt?.slice(0, 10) ?? 'none'})` : undefined;
+    return { source: src.id, name: src.name, items, error: errors[src.id], note };
+  });
   const text = [
     `Feeds run ${runId} — one block per source; keep them separate.`,
     ...blocks.map(b => [
