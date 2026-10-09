@@ -1,0 +1,7 @@
+MikuDance
+Copyright (c) 2026 miko8422
+
+This project is a derivative of botmux (https://github.com/deepcoldy/botmux),
+Copyright (c) 2026 botmux contributors, licensed under the MIT License
+(see LICENSE). Most of the code under src/, test/, scripts/, packages/ and
+docs/botmux/ is botmux; MikuDance-specific code lives mainly in src/manager/.

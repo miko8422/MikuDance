@@ -1,4 +1,4 @@
-# goal.md — Long-Lived Manager Bot Based on botmux
+# MikuDance plan v0 (superseded) — Long-Lived Manager Bot Based on botmux
 
 > Version: 1.0 · Date: 2026-09-30  
 > Purpose: A directly implementable specification for Codex covering goals, architecture, behavioral contracts, and acceptance criteria.  

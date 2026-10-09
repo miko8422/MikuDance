@@ -1,3 +1,9 @@
+# MikuDance (built on botmux)
+
+This repo is **MikuDance** (private, github.com/miko8422/MikuDance), a personal manager_bot built on a copy of botmux. Start with `README.md`. MikuDance code lives mainly in `src/manager/`; plans are in `docs/mikudance/`. The upstream botmux PR, commit-format and release rules below still apply as engineering guidance, but there is **no upstream remote**: never open PRs against botmux or publish to npm. Never commit `.env`.
+
+---
+
 # botmux
 
 飞书话题群 ↔ AI 编程 CLI 桥接。Daemon 监听飞书消息，每个新话题自动 spawn 一个独立 CLI 进程（Claude Code / Codex / Gemini 等 20+ 种，完整列表见 README）。
