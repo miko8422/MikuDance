@@ -142,6 +142,8 @@ export interface Epoch {
   state: EpochState;
   /** Conversation before this time has been curated into memory. */
   curatedUntil: number;
+  /** The user asked for a fresh conversation (/new): rotate as soon as it's idle. */
+  rotateRequested: boolean;
   attempts: number;
   error?: string;
   closeReason?: string;
@@ -188,7 +190,7 @@ function rowToEpoch(r: Record<string, unknown>): Epoch {
     initialScore: Number(r.initial_score), dueAt: Number(r.due_at),
     config: JSON.parse(String(r.config)) as RetentionConfig,
     generation: Number(r.generation), state: String(r.state) as EpochState,
-    curatedUntil: Number(r.curated_until), attempts: Number(r.attempts),
+    curatedUntil: Number(r.curated_until), rotateRequested: Number(r.rotate_requested ?? 0) === 1, attempts: Number(r.attempts),
     error: r.error ? String(r.error) : undefined, closeReason: r.close_reason ? String(r.close_reason) : undefined,
     updatedAt: Number(r.updated_at),
   };
@@ -202,6 +204,7 @@ export class EpochStore {
     this.db = openDatabaseSyncOrThrow(path);
     this.db.exec(SCHEMA);
     try { this.db.exec('ALTER TABLE epochs ADD COLUMN anchor TEXT'); } catch { /* already migrated */ }
+    try { this.db.exec('ALTER TABLE epochs ADD COLUMN rotate_requested INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
   }
 
   close(): void { this.db.close(); }
@@ -241,6 +244,13 @@ export class EpochStore {
   bump(sessionId: string, lastUserAt: number, now = Date.now()): void {
     this.db.prepare(`UPDATE epochs SET last_user_at=?, generation=generation+1, state=CASE WHEN state='rotating' THEN 'active' ELSE state END, updated_at=? WHERE session_id=?`)
       .run(lastUserAt, now, sessionId);
+  }
+
+  /** /new: rotate this conversation (save memory + handoff) once it is idle. */
+  requestRotation(sessionId: string, now = Date.now()): boolean {
+    return Number(this.db.prepare(`UPDATE epochs SET rotate_requested=1, attempts=0,
+        state=CASE WHEN state='failed' THEN 'active' ELSE state END, updated_at=? WHERE session_id=? AND state!='closed'`)
+      .run(now, sessionId).changes) === 1;
   }
 
   /** Conditional transition: only if nobody bumped the generation meanwhile. */
@@ -299,7 +309,9 @@ export function decide(epoch: Epoch, obs: { alive: boolean; busy: boolean; stats
     return { kind: 'bump', lastUserAt: s.lastUserAt };
   }
   if (s.answered && s.lastReplyAt !== undefined && s.lastReplyAt > epoch.lastReplyAt) return { kind: 'record', stats: s };
-  if (obs.busy || !s.answered || !epoch.dueAt || waiting) return { kind: 'none' };
-  if (now >= epoch.dueAt) return { kind: 'rotate' };
+  // Nothing said yet counts as idle for an explicit /new.
+  const idle = s.answered || (epoch.rotateRequested && s.lastUserAt === undefined);
+  if (obs.busy || !idle || waiting) return { kind: 'none' };
+  if (epoch.rotateRequested || (epoch.dueAt && now >= epoch.dueAt)) return { kind: 'rotate' };
   return { kind: 'none' };
 }

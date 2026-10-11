@@ -30,6 +30,8 @@ export interface RotationDeps {
   closeSession(sessionId: string): Promise<boolean>;
   /** Is this session still busy right now (fresh check before closing)? */
   isBusy(sessionId: string): boolean;
+  /** Tell the chat a requested fresh conversation (/new) is ready. */
+  notifyRotated?(user: ManagerUser, epoch: Epoch): Promise<void>;
   config?: RetentionConfig;
   now(): number;
   log(message: string): void;
@@ -89,6 +91,7 @@ async function curateEpoch(epoch: Epoch, user: ManagerUser, deps: RotationDeps, 
     if (!closed) throw new Error('botmux did not confirm the close');
   }
   deps.epochs.finish(epoch.sessionId, closeAfter ? 'rotated' : 'closed-elsewhere', deps.now());
+  if (closeAfter && epoch.rotateRequested) await deps.notifyRotated?.(user, epoch).catch(err => deps.log(`[manager] ${user.userId}: /new notice failed: ${err instanceof Error ? err.message : String(err)}`));
   deps.log(`[manager] ${user.userId}: session ${epoch.sessionId.slice(0, 8)} ${closeAfter ? 'rotated' : 'curated after close'}`);
 }
 

@@ -293,6 +293,7 @@ import {
   pruneSteerFanoutState,
   ensureAutomaticTaskContinuationLease,
   ensurePrincipalLaneInboundTurnBinding,
+  requestSessionRestart,
 } from './core/worker-pool.js';
 import { waitAllWithin, trackProducerQuiet, trackProcessExited } from './core/producer-quiescence.js';
 import { AbortDeadlineError, hasExactSafeJsonKeys, ipcRoute, isTrustedHostIpcRequest, JsonBodyTooLargeError, jsonRes, readJsonBody, runWithAbortDeadline, setBotName, setLarkAppId, startIpcServer, setBotRenamer, setBotAvatarChanger, setBotDescriptionManager, armCoreOnlyReadinessGate, setCoreOnlyReady, setSupervisorShutdownHandler, setCrossPrincipalInterruptionDisableHandler } from './core/dashboard-ipc-server.js';
@@ -584,7 +585,7 @@ function republishResolvedAllowedUsers(larkAppId: string, resolved: string[]): v
   try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, probeBotOpenId, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, probeBotOpenId, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, extractMessageTextForRouting, canRunDaemonCommand, evaluateTalk, evaluateBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers } from './im/lark/event-dispatcher.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, listAllDocSubscriptions, listDocSubscriptionsForSession, normalizeDocNativeWatchSubscription, putDocSubscription, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReaction, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments } from './im/lark/doc-comment.js';
 import { learnFromMentions, resolveSender, flushIdentityCacheSync, type ResolvedSender } from './im/lark/identity-cache.js';
@@ -21387,13 +21388,86 @@ async function managerChatGate(data: any, ctx: RoutingContext): Promise<boolean>
     const result = ctx.chatType === 'p2p'
       ? await managerIngress({ unionId: data?.sender?.sender_id?.union_id, openId: data?.sender?.sender_id?.open_id }, ctx.chatId, deps)
       : await groupIngress(ctx.chatId, deps);
-    if (!result.allowed) logger.info(`[manager] refused ${result.reason} ${ctx.chatType === 'p2p' ? 'DM' : 'group'} ${ctx.chatId}`);
-    return result.allowed;
+    if (!result.allowed) {
+      logger.info(`[manager] refused ${result.reason} ${ctx.chatType === 'p2p' ? 'DM' : 'group'} ${ctx.chatId}`);
+      return false;
+    }
+    return !(await managerCommandGate(data, ctx, result.user, { users, memory, epochs }));
   } catch (err) {
     logger.warn(`[manager] chat gate failed: ${err instanceof Error ? err.message : String(err)}`);
     return false;
   } finally {
     users.close(); memory.close(); epochs.close();
+  }
+}
+
+/**
+ * MikuDance's own slash commands (/model /new /status …) in a ManagerBot chat.
+ * Returns true when the message was a command it answered (nothing else runs).
+ */
+async function managerCommandGate(
+  data: any,
+  ctx: RoutingContext,
+  profile: import('./manager/users.js').ManagerUser,
+  stores: { users: import('./manager/users.js').UserStore; memory: import('./manager/memory.js').MemoryStore; epochs: import('./manager/lifecycle.js').EpochStore },
+): Promise<boolean> {
+  const raw = extractMessageTextForRouting(data?.message);
+  const text = raw ? stripLeadingMentions(raw.trim(), data?.message?.mentions ?? []).trim() : '';
+  const { managerCommandName, handleManagerCommand, readCodexCatalog } = await import('./manager/commands.js');
+  if (!managerCommandName(text)) return false;
+  const { ManagerRegistry, defaultRegistryPath } = await import('./manager/registry.js');
+  const { DEFAULT_RETENTION } = await import('./manager/lifecycle.js');
+  const { writeUserFolder } = await import('./manager/workspace.js');
+  const { composeRowFromActive } = await import('./core/dashboard-rows.js');
+  const openId: string | undefined = data?.sender?.sender_id?.open_id;
+  const unionId: string | undefined = data?.sender?.sender_id?.union_id;
+  const sender = stores.users.matchSender({ unionId, openId });
+  const isAdmin = sender?.role === 'admin' || canOperate(ctx.larkAppId, ctx.chatId, openId, unionId);
+  const findLive = () => activeSessions.get(sessionKey(ctx.anchor, ctx.larkAppId));
+  const busyOf = (ds: NonNullable<ReturnType<typeof findLive>>) => {
+    try { return ['working', 'analyzing', 'starting'].includes(String(composeRowFromActive(ds).status)); } catch { return true; }
+  };
+  let registry: import('./manager/registry.js').ManagerRegistry | undefined;
+  try {
+    const outcome = await handleManagerCommand(text, { profile, sender, isAdmin }, {
+      ...stores,
+      registry: () => (registry ??= new ManagerRegistry(defaultRegistryPath(config.session.dataDir))),
+      catalog: () => readCodexCatalog(),
+      chatCli: getBot(ctx.larkAppId).config.cliId,
+      live: () => {
+        const ds = findLive();
+        if (!ds || ds.session.status !== 'active') return undefined;
+        return { sessionId: ds.session.sessionId, busy: busyOf(ds), createdAt: Date.parse(ds.session.createdAt) || ds.spawnedAt };
+      },
+      restartLive: async () => {
+        const ds = findLive();
+        if (!ds?.worker || ds.worker.killed) return false;
+        requestSessionRestart(ds, { source: 'slash', notify: async () => {} });
+        return true;
+      },
+      trackLive: (sessionId) => {
+        const ds = findLive();
+        if (!ds) return;
+        stores.epochs.ensure({
+          sessionId, userId: profile.userId, chatId: ctx.chatId,
+          anchor: ds.scope === 'thread' ? ds.session.rootMessageId : ds.chatId,
+          startedAt: Date.parse(ds.session.createdAt) || ds.spawnedAt, config: DEFAULT_RETENTION,
+        });
+      },
+      refreshFolder: (user) => { writeUserFolder(user, { dataDir: config.session.dataDir, managerAppId: ctx.larkAppId, memory: stores.memory, epochs: stores.epochs }); },
+      now: Date.now,
+    });
+    if (outcome.kind === 'pass') return false;
+    // A normal chat bubble that still renders markdown (bold, `code`).
+    await replyMessage(ctx.larkAppId, ctx.messageId, JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: outcome.text }]] } }), 'post', ctx.scope === 'thread');
+    logger.info(`[manager] ${profile.userId}: ${text.split(/\s+/)[0]} by ${sender?.userId ?? openId ?? '?'}`);
+    return true;
+  } catch (err) {
+    logger.warn(`[manager] command failed: ${err instanceof Error ? err.message : String(err)}`);
+    await replyMessage(ctx.larkAppId, ctx.messageId, JSON.stringify({ text: `命令没执行成功：${err instanceof Error ? err.message : String(err)}` }), 'text').catch(() => {});
+    return true;
+  } finally {
+    registry?.close();
   }
 }
 
@@ -28054,6 +28128,17 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           post, react, liveDs, isBusy,
         };
       })();
+      // Each profile's chosen chat model (/model) follows its chat across rotations.
+      {
+        const { setSessionModelPreference } = await import('./core/session-model.js');
+        const { isCodexReasoningEffort } = await import('./services/codex-reasoning-effort.js');
+        setSessionModelPreference((larkAppId, chatId, cliId) => {
+          if (larkAppId !== appId || (cliId && cliId !== cfg.cliId)) return undefined;
+          const choice = mgr.users.byChat(chatId)?.settings.models?.chat;
+          if (!choice) return undefined;
+          return { model: choice.model, reasoningEffort: isCodexReasoningEffort(choice.effort) ? choice.effort : undefined };
+        });
+      }
       const log = (m: string) => logger.info(m);
       const writeFolder = (user: Parameters<typeof mgr.writeUserFolder>[0]) => mgr.writeUserFolder(user, { dataDir, managerAppId: appId, memory: mgr.memory, epochs: mgr.epochs });
       let ticking = false;
@@ -28110,6 +28195,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             isBusy: (sessionId) => {
               const ds = mgr.liveDs().find(d => d.session.sessionId === sessionId);
               return ds ? mgr.isBusy(ds) : false;
+            },
+            notifyRotated: async (_user, epoch) => {
+              const text = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: '新对话准备好了～要记的已经存好，接着说吧。' }]] } });
+              if (epoch.anchor !== epoch.chatId) await replyMessage(appId, epoch.anchor, text, 'post', true);
+              else await sendMessage(appId, epoch.chatId, text, 'post');
             },
             now: Date.now, log,
           })) void job;

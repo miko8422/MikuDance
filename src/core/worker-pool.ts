@@ -36,7 +36,7 @@ import {
 } from '../services/message-listener-run-preview-store.js';
 import { persistStreamCardState, rememberLastCliInput } from './session-manager.js';
 import { spawnWorker, isStandaloneBinary, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
-import { resolveSessionLaunchModel, resolveSessionGroupSettings } from './session-model.js';
+import { resolveSessionLaunchModel, resolveSessionGroupSettings, resolveSessionPreference } from './session-model.js';
 import { effectiveReplyDelivery } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, isSubstituteTurn, pickTurnReplyTarget, rehomeReplyTargetState, replyTargetKey } from './reply-target.js';
 import { updateMessage, deleteMessage, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
@@ -2353,6 +2353,10 @@ function sessionAgentConfig(
     ds.session.reasoningEffort = undefined;
     sessionStore.updateSession(ds.session);
   }
+  // A host per-chat preference (MikuDance profile) outranks the frozen effort, when supported.
+  const preferredEffort = resolveSessionPreference(ds, ds.session.cliId ?? botCfg.cliId).reasoningEffort;
+  const reasoningEffort = preferredEffort && cliModelSupportsReasoningEffort(ds.session.cliId ?? botCfg.cliId, model, preferredEffort)
+    ? preferredEffort : ds.session.reasoningEffort;
   return {
     cliId: ds.session.cliId ?? botCfg.cliId,
     cliRuntime: ds.session.cliRuntime,
@@ -2361,7 +2365,7 @@ function sessionAgentConfig(
     cliLaunchMode: ds.session.cliLaunchMode,
     model,
     modelBackendVariant: ds.session.modelBackendVariant,
-    reasoningEffort: ds.session.reasoningEffort,
+    reasoningEffort,
     launchShell: botCfg.launchShell,
     startupCommands: botCfg.startupCommands,
   };

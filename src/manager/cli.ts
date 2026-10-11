@@ -20,6 +20,7 @@ import { RoutineStore, DIGEST_BLOCKS, parseHhMm } from './routines.js';
 import { writeUserFolder } from './workspace.js';
 import { spawn } from 'node:child_process';
 import { ensureExecutor, isExecutorCli, removeExecutors, syncExecutors, EXECUTOR_CLIS, type ExecutorDeps } from './executors.js';
+import { codeModelFor } from './commands.js';
 import { isValidRoleProfileId, listRoleProfileEntries, listRoleProfiles, writeRoleProfileEntry } from '../services/role-profile-store.js';
 
 const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot's tool)
@@ -424,10 +425,14 @@ async function cmdLaunch(args: Args): Promise<number> {
       throw new Error(`an identical task was launched ${ago(duplicate.createdAt)} in this folder (session ${duplicate.sessionId.slice(0, 8)}); pass --again to launch another`);
     }
 
+    // No --model: the profile's default for this CLI (`/model code …`).
+    const preferred = flag(args, '--model') ? undefined : codeModelFor(caller.user, executor.cliId ?? cli);
+    const model = flag(args, '--model') ?? preferred?.model;
+    const reasoningEffort = flag(args, '--reasoning-effort') ?? preferred?.effort;
     const created = await ipc(executor, 'POST', '/api/headless/sessions', {
       title, workingDir: cwd,
-      ...(flag(args, '--model') ? { model: flag(args, '--model') } : {}),
-      ...(flag(args, '--reasoning-effort') ? { reasoningEffort: flag(args, '--reasoning-effort') } : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
     });
     if (!created.body?.ok) throw new Error(`could not create session: ${created.body?.error ?? `HTTP ${created.status}`}`);
     const sessionId = String(created.body.sessionId);
@@ -438,7 +443,7 @@ async function cmdLaunch(args: Args): Promise<number> {
       ownerUser: caller.user?.userId,
     });
     const trigger = await ipc(executor, 'POST', '/api/trigger', buildTrigger(executor, sessionId, headlessId, task, title, {
-      model: flag(args, '--model'), reasoningEffort: flag(args, '--reasoning-effort'),
+      model, reasoningEffort,
     }));
     const triggered = trigger.body as TriggerResponse & { ok?: boolean };
     if (!triggered?.ok) throw new Error(`session ${sessionId.slice(0, 8)} created but the task was not delivered: ${triggered?.error ?? `HTTP ${trigger.status}`}`);

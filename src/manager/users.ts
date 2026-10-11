@@ -33,6 +33,13 @@ export interface UserSettings {
   executors?: Record<string, string>;
   /** Groups only: member user ids buzzed for this group's watch alerts. */
   notify?: string[];
+  /** Model choices: the ManagerBot conversation, and defaults for coding sessions per CLI. */
+  models?: { chat?: ModelChoice; code?: Record<string, ModelChoice> };
+}
+
+export interface ModelChoice {
+  model?: string;
+  effort?: string;
 }
 
 export interface ManagerUser {
@@ -128,9 +135,21 @@ export class UserStore {
     this.db.exec(SCHEMA);
     try { this.db.exec(`ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'`); } catch { /* already migrated */ }
     this.db.exec(`CREATE TABLE IF NOT EXISTS pending_chats (chat_id TEXT PRIMARY KEY, name TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS manager_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
   }
 
   close(): void { this.db.close(); }
+
+  /** Team-wide settings (JSON values), e.g. the models members may pick. */
+  getSetting<T>(key: string): T | undefined {
+    const r = this.db.prepare('SELECT value FROM manager_settings WHERE key=?').get(key) as { value?: string } | undefined;
+    return r?.value === undefined ? undefined : JSON.parse(r.value) as T;
+  }
+
+  setSetting(key: string, value: unknown): void {
+    if (value === undefined) this.db.prepare('DELETE FROM manager_settings WHERE key=?').run(key);
+    else this.db.prepare('INSERT OR REPLACE INTO manager_settings(key, value) VALUES(?,?)').run(key, JSON.stringify(value));
+  }
 
   /** Register a group chat as one shared user. */
   addGroup(input: { groupId: string; chatId: string; name?: string; team?: string; roots?: string[]; now?: number }): ManagerUser {

@@ -3,7 +3,9 @@ import type { CliId } from '../adapters/cli/types.js';
 
 /** Minimal shape of the runtime session needed to resolve a launch model. */
 export type LaunchModelSession = {
+  larkAppId?: string;
   session: {
+    chatId?: string;
     cliId?: CliId;
     model?: string;
     groupDefaultModels?: GroupDefaultModels;
@@ -13,6 +15,23 @@ export type LaunchModelSession = {
   };
   spawnModelOverride?: string;
 };
+
+/**
+ * Per-chat model preference supplied by the host (MikuDance registers one for
+ * its ManagerBot: each profile's chosen model follows that profile's chat
+ * across conversation rotations). Unset for every other bot.
+ */
+export type SessionModelPreference = (larkAppId: string, chatId: string, cliId: string | undefined) => GroupModelSettings | undefined;
+let sessionModelPreference: SessionModelPreference | undefined;
+
+export function setSessionModelPreference(fn: SessionModelPreference | undefined): void {
+  sessionModelPreference = fn;
+}
+
+export function resolveSessionPreference(ds: LaunchModelSession, cliId: string | undefined): GroupModelSettings {
+  if (!sessionModelPreference || !ds.larkAppId || !ds.session.chatId) return {};
+  try { return sessionModelPreference(ds.larkAppId, ds.session.chatId, cliId) ?? {}; } catch { return {}; }
+}
 
 /** Scope is checked at launch: some creation paths assign it after creating the row. */
 export function resolveSessionGroupSettings(ds: LaunchModelSession, cliId: string | undefined): GroupModelSettings {
@@ -39,6 +58,7 @@ export type LaunchModelBotConfig = { cliId?: CliId; model?: string };
  * Precedence:
  *   1. `spawnModelOverride` — an explicit per-trigger choice (trigger API
  *      `options.model`), in-memory only, see DaemonSession.
+ *   1b. the host's per-chat preference ({@link setSessionModelPreference}).
  *   2. the group default captured at topic creation, for the selected CLI.
  *      Later group edits never alter this snapshot.
  *   3. the live bot config, **only when the session's frozen `cliId` still
@@ -62,6 +82,8 @@ export function resolveSessionLaunchModel(
 ): string | undefined {
   if (ds.spawnModelOverride) return ds.spawnModelOverride;
   const cliId = ds.session.cliId ?? botCfg?.cliId;
+  const preferred = resolveSessionPreference(ds, cliId).model;
+  if (preferred) return preferred;
   const groupModel = resolveSessionGroupSettings(ds, cliId).model;
   if (groupModel) return groupModel;
   // No live config to consult (deregistered bot / display surfaces that tolerate

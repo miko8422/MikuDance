@@ -142,6 +142,21 @@ botmux manager digest set --as alice --on --time 09:00 --blocks x,hn,papers
 - **Group chats** can be one shared profile: `botmux manager groups add infra --chat oc_… --name "Infra" --roots ~/work/infra --notify alice,bob`. Everyone in the group can then use ManagerBot there; unregistered groups get a reply with their chat id (`groups pending` lists them).
 - `botmux manager audit` shows who launched, closed, linked or changed what.
 
+### Chat commands
+
+MikuDance answers these itself in a ManagerBot chat (`src/manager/commands.ts`); settings are stored on the chat's profile, so they survive conversation rotations. `/help` lists only what the sender may use.
+
+| Command | Who |
+|---|---|
+| `/help`, `/status`, `/model` (show), `/models`, `/memory` | anyone in the chat |
+| `/model <model> [effort]`, `/effort <level>`, `/model code [codex\|claude-code] <model> [effort]`, `/model reset`, `/new` (= `/clear`), `/forget <id>`, `/digest on\|off\|HH:MM` | the profile: the member in their DM; in a group only its `--notify` members; admins anywhere |
+| `/users`, `/groups`, `/audit [n]`, `/model for <id> …`, `/models allow a,b \| any` | admins (role `admin` or the bot owner) |
+| `/mcp`, `/plugin`, `/cd`, `/repo` | admins only in ManagerBot chats; other botmux commands keep botmux's owner-only rule |
+
+- `/model` switches the live conversation right away (its CLI restarts with the context kept) when it isn't mid-answer; effort applies from the next conversation.
+- `/model code …` is the default for coding sessions this profile launches; `launch --model` still wins.
+- `/new` saves memory and a handoff first, then starts a fresh conversation and says so.
+
 ### `botmux manager` reference
 
 ManagerBot runs these itself; you can also use them from a terminal.
