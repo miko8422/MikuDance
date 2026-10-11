@@ -1,6 +1,6 @@
 # MikuDance plan v2: team (multi-user) + multi-CLI
 
-> Status: **phase 1 built and deployed** (2026-10-10) · phases 2–5 pending · follows `plan-v1.md`.
+> Status: **phases 1–2 built and deployed** (2026-10-11; group profiles included) · phases 3–5 pending · follows `plan-v1.md`.
 > Replaces an earlier container-based draft (dropped: all users are trusted teammates).
 
 ## 0. Goal and threat model
@@ -158,12 +158,16 @@ botmux supports 32 CLIs. The manager layer currently assumes Codex for:
 
 **Routines outside the conversation:** the daily brief and watch alerts are written by one-shot jobs in the user's persona and posted straight into their DM (one message per source, mood reaction; alerts buzzed to the watch owner). They never enter the conversation, its lifetime or its memory. Sources are collected once per day for everyone; delivery is tracked per user; a brief missed while the Mac slept is delivered until 21:00.
 
+## 2.9 Group chats as one shared user (added 2026-10-11)
+
+A group chat can be registered as a profile of its own (`botmux manager groups add <id> --chat oc_…`). It behaves exactly like a team member: its own folder, rules, memory (group-level knowledge only, never personal details about members), handoff, workspace roots, sandboxed executors, persona and daily brief. Registration binds the chat to the group's folder on the manager daemon, which also lets **everyone in that group** talk to ManagerBot there; operator commands stay admin-only. Unregistered groups get one reply with their chat id and the exact `groups add` command, and are listed under `groups pending`. Watch alerts in a group are posted to the group and buzz the members in its `notify` list. In topic-style groups each topic is its own session; all of them share the group's memory.
+
 ## 3. Phases
 
 | # | Phase | Delivers | Size |
 |---|---|---|---|
 | 1 ✅ | **Users + per-user ManagerBot** (+ lifecycle, memory, out-of-conversation routines and watches, CLI scoping) | `users` table and admin commands; ingress check for unregistered users; DM → personal folder binding; per-user `AGENTS.md` and `memory/`; caller identity in the CLI; Codex memories verified off; per-user persona | M (~900 lines) |
-| 2 | **Workspaces + per-user executors** | Workspace roots and `launch` enforcement; `local_<user>` sandboxed executors; owner stamping on headless sessions; crash-diagnostic-shell fix; registry, watch and schedule scoping; watch buzz to the owner; audit log | M–L (~1.2k) |
+| 2 ✅ | **Workspaces + per-user executors** (+ group profiles) | Workspace roots and `launch` enforcement; `local_<user>` sandboxed executors; owner stamping on headless sessions; crash-diagnostic-shell fix; registry, watch and schedule scoping; watch buzz to the owner; audit log | M–L (~1.2k) |
 | 3 | **Per-user news and routines** | Per-user delivery tracking, subscriptions and daily-brief tasks; live-search caps | M (~600) |
 | 4 | **Per-user dashboard** | Personal login links; filtering of sessions, events, schedules and session routes by owner | M (~700) |
 | 5 | **Multi-CLI** | Per-CLI executors, `launch --cli`, parser registry, Tier 2 parsers, `CLAUDE.md` / `GEMINI.md` rules | M (~700) |

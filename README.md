@@ -138,6 +138,9 @@ botmux manager digest set --as alice --on --time 09:00 --blocks x,hn,papers
 - A ManagerBot conversation lives 2 h after the last answered message plus a short log-decay; then important things are saved to that user's memory, a handoff is written, and the next message starts a fresh session that already knows both.
 - The daily brief and watch alerts are delivered outside the conversation (one message per source).
 - `botmux manager` scopes everything to the calling user; from a host terminal you act as admin (`--as <user>` to act for someone).
+- Each profile's coding sessions run on its own executor (`local_<id>_<cli>`, apiOnly, sandboxed to its workspace folders, own Codex history), created on first launch; `launch --cli claude-code` picks another CLI. `users sandbox <id> off` makes a profile use the shared executor instead (needed for folders inside `~/.botmux`).
+- **Group chats** can be one shared profile: `botmux manager groups add infra --chat oc_… --name "Infra" --roots ~/work/infra --notify alice,bob`. Everyone in the group can then use ManagerBot there; unregistered groups get a reply with their chat id (`groups pending` lists them).
+- `botmux manager audit` shows who launched, closed, linked or changed what.
 
 ### `botmux manager` reference
 

@@ -60,7 +60,7 @@ describe('manager watches', () => {
     const calls: string[] = [];
     const d: WatchDeliveryDeps = {
       runAgent: async () => JSON.stringify({ markdown: '**登录修复完成**，测试全绿。', emoji: 'done' }),
-      cwd: '/tmp', persona: 'Natsume', recipientOpenId: 'ou_alice',
+      cwd: '/tmp', persona: 'Natsume', recipientOpenIds: ['ou_alice'],
       post: async (md) => { calls.push(`post:${md.split('\n')[0]}`); return 'om_1'; },
       react: async (id, e) => { calls.push(`react:${id}:${e}`); },
       urgent: async (id, ids) => { calls.push(`urgent:${id}:${ids.join(',')}`); },

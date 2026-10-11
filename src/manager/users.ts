@@ -1,13 +1,16 @@
-// Team members of manager_bot. Everything per-user in MikuDance (ManagerBot
-// folder, memory, sessions, routines, news delivery) hangs off a row here.
-// Identity is the Feishu union_id (stable across our apps); until a user's
-// first DM it may be known only by the contact they were added with.
+// Profiles ("principals") of manager_bot: team members, and group chats that
+// are registered as one shared user. Everything per-profile in MikuDance
+// (ManagerBot folder, memory, sessions, executors, routines, news delivery)
+// hangs off a row here. A member is identified by Feishu union_id (stable
+// across our apps; until their first DM maybe only by the contact they were
+// added with); a group by its chat id.
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../services/sqlite-compat.js';
 
 export type UserRole = 'admin' | 'member';
+export type PrincipalKind = 'user' | 'group';
 export type UserStatus = 'active' | 'suspended';
 
 export interface DigestSettings {
@@ -22,10 +25,20 @@ export interface UserSettings {
   digest?: DigestSettings;
   /** Role-profile id used as this user's persona (else the bot-wide role). */
   persona?: string;
+  /** Run coding sessions on this profile's own sandboxed executors (default true). */
+  sandbox?: boolean;
+  /** CLI used when a launch doesn't name one (default codex). */
+  defaultCli?: string;
+  /** Executor bot per CLI: { codex: 'local_alice_codex', … } (managed by MikuDance). */
+  executors?: Record<string, string>;
+  /** Groups only: member user ids buzzed for this group's watch alerts. */
+  notify?: string[];
 }
 
 export interface ManagerUser {
   userId: string;
+  /** 'group': a group chat registered as one shared user. */
+  kind: PrincipalKind;
   name: string;
   role: UserRole;
   status: UserStatus;
@@ -90,6 +103,7 @@ function rowToUser(r: Record<string, unknown>): ManagerUser {
   const parse = <T>(v: unknown, fallback: T): T => { try { return v ? JSON.parse(String(v)) as T : fallback; } catch { return fallback; } };
   return {
     userId: String(r.user_id),
+    kind: String(r.kind ?? 'user') === 'group' ? 'group' : 'user',
     name: String(r.name),
     role: String(r.role) === 'admin' ? 'admin' : 'member',
     status: String(r.status) === 'suspended' ? 'suspended' : 'active',
@@ -112,9 +126,37 @@ export class UserStore {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = openDatabaseSyncOrThrow(path);
     this.db.exec(SCHEMA);
+    try { this.db.exec(`ALTER TABLE users ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'`); } catch { /* already migrated */ }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS pending_chats (chat_id TEXT PRIMARY KEY, name TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)`);
   }
 
   close(): void { this.db.close(); }
+
+  /** Register a group chat as one shared user. */
+  addGroup(input: { groupId: string; chatId: string; name?: string; team?: string; roots?: string[]; now?: number }): ManagerUser {
+    if (!/^oc_[A-Za-z0-9_-]+$/.test(input.chatId)) throw new Error('--chat must be a Feishu chat id (oc_…)');
+    if (this.byChat(input.chatId)) throw new Error(`chat ${input.chatId} is already registered`);
+    const u = this.add({ userId: input.groupId, name: input.name, contact: input.chatId, team: input.team, roots: input.roots, now: input.now });
+    this.db.prepare(`UPDATE users SET kind='group', dm_chat_id=? WHERE user_id=?`).run(input.chatId, input.groupId);
+    this.db.prepare('DELETE FROM pending_chats WHERE chat_id=?').run(input.chatId);
+    return this.get(u.userId)!;
+  }
+
+  /** Remember a group chat that tried to use ManagerBot before being registered. */
+  notePendingChat(chatId: string, name: string | undefined, now = Date.now()): void {
+    this.db.prepare(`INSERT INTO pending_chats(chat_id, name, first_seen, last_seen) VALUES(?,?,?,?)
+      ON CONFLICT(chat_id) DO UPDATE SET name=COALESCE(excluded.name, pending_chats.name), last_seen=excluded.last_seen`).run(chatId, name ?? null, now, now);
+  }
+
+  pendingChats(): Array<{ chatId: string; name?: string; firstSeen: number; lastSeen: number }> {
+    return (this.db.prepare('SELECT * FROM pending_chats ORDER BY last_seen DESC').all() as Array<Record<string, unknown>>)
+      .map(r => ({ chatId: String(r.chat_id), name: r.name ? String(r.name) : undefined, firstSeen: Number(r.first_seen), lastSeen: Number(r.last_seen) }));
+  }
+
+  /** Profile owning a given executor bot. */
+  byExecutor(larkAppId: string): ManagerUser | undefined {
+    return this.list().find(u => Object.values(u.settings.executors ?? {}).includes(larkAppId));
+  }
 
   add(input: { userId: string; name?: string; contact: string; role?: UserRole; team?: string; roots?: string[]; now?: number }): ManagerUser {
     if (!isValidUserId(input.userId)) throw new Error(`user id must match ${USER_ID_RE} (e.g. alice, bob_li)`);
@@ -148,19 +190,19 @@ export class UserStore {
   /** Match a Feishu sender by union_id, else by the manager-app open_id. */
   matchSender(sender: { unionId?: string; openId?: string }): ManagerUser | undefined {
     if (sender.unionId) {
-      const r = this.db.prepare('SELECT * FROM users WHERE union_id=?').get(sender.unionId) as Record<string, unknown> | undefined;
+      const r = this.db.prepare(`SELECT * FROM users WHERE kind='user' AND union_id=?`).get(sender.unionId) as Record<string, unknown> | undefined;
       if (r) return rowToUser(r);
     }
     if (sender.openId) {
-      const r = this.db.prepare('SELECT * FROM users WHERE open_id=? OR contact=?').get(sender.openId, sender.openId) as Record<string, unknown> | undefined;
+      const r = this.db.prepare(`SELECT * FROM users WHERE kind='user' AND (open_id=? OR contact=?)`).get(sender.openId, sender.openId) as Record<string, unknown> | undefined;
       if (r) return rowToUser(r);
     }
     return undefined;
   }
 
-  /** Users added by email/phone whose Feishu identity isn't known yet. */
+  /** Members added by email/phone whose Feishu identity isn't known yet. */
   unresolved(): ManagerUser[] {
-    return this.list().filter(u => !u.openId && !u.unionId);
+    return this.list().filter(u => u.kind === 'user' && !u.openId && !u.unionId);
   }
 
   /** Record identity facts learned from a Feishu event (first DM etc). */

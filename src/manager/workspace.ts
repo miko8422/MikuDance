@@ -29,7 +29,7 @@ export function writeUserFolder(user: ManagerUser, deps: WorkspaceDeps): string 
   mkdirSync(join(folder, 'memory'), { recursive: true, mode: 0o700 });
   const memories = deps.memory.list(user.userId);
   const handoff = deps.epochs.handoff(user.userId)?.content;
-  const text = renderUserAgentsMd({ name: user.name, role: user.role, memory: renderMemory(memories), handoff, roots: user.roots });
+  const text = renderUserAgentsMd({ kind: user.kind, name: user.name, role: user.role, memory: renderMemory(memories), handoff, roots: user.roots });
   for (const name of INSTRUCTION_FILES) writeIfChanged(join(folder, name), text);
   writeMemoryFile(folder, memories);
   for (const root of user.roots) mkdirSync(root, { recursive: true });

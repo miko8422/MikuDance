@@ -11,6 +11,8 @@ import { userFolder } from './users.js';
 export interface ObservedSession {
   sessionId: string;
   chatId: string;
+  /** Queue key: chat id (chat scope) or topic root message id (thread scope). */
+  anchor?: string;
   createdAt: number;
   /** A turn is in progress (or starting). */
   busy: boolean;
@@ -45,7 +47,7 @@ function codeOnlyHandoff(conv: ConvMessage[], endedAt: number): string {
 }
 
 async function curateEpoch(epoch: Epoch, user: ManagerUser, deps: RotationDeps, closeAfter: boolean): Promise<void> {
-  const conv = readConversation(deps.dataDir, epoch.chatId, epoch.sessionId, epoch.startedAt);
+  const conv = readConversation(deps.dataDir, epoch.anchor, epoch.sessionId, epoch.startedAt);
   const fresh = conv.filter(m => m.at > epoch.curatedUntil);
   const endedAt = conv.at(-1)?.at ?? deps.now();
   let handoff: string;
@@ -58,6 +60,7 @@ async function curateEpoch(epoch: Epoch, user: ManagerUser, deps: RotationDeps, 
     const result = await curate(deps.runAgent, {
       cwd: userFolder(user),
       userName: user.name,
+      kind: user.kind,
       memories: deps.memory.list(user.userId),
       conversation: fresh,
     });
@@ -70,7 +73,7 @@ async function curateEpoch(epoch: Epoch, user: ManagerUser, deps: RotationDeps, 
   if (closeAfter) {
     // Re-check right before closing: a message that arrived during curation
     // keeps the session alive (memory edits stay; the handoff is not used).
-    const now = readConversation(deps.dataDir, epoch.chatId, epoch.sessionId, epoch.startedAt);
+    const now = readConversation(deps.dataDir, epoch.anchor, epoch.sessionId, epoch.startedAt);
     const latest = turnStats(now);
     if ((latest.lastUserAt ?? 0) > epoch.lastUserAt || deps.isBusy(epoch.sessionId)) {
       deps.epochs.abort(epoch.sessionId, deps.now());
@@ -120,8 +123,8 @@ export function lifecycleTick(live: ObservedSession[], deps: RotationDeps): Arra
   for (const s of live) {
     const user = deps.users.byChat(s.chatId);
     if (!user) continue;
-    let epoch = deps.epochs.ensure({ sessionId: s.sessionId, userId: user.userId, chatId: s.chatId, startedAt: s.createdAt, config, now });
-    const stats = turnStats(readConversation(deps.dataDir, s.chatId, s.sessionId, epoch.startedAt));
+    let epoch = deps.epochs.ensure({ sessionId: s.sessionId, userId: user.userId, chatId: s.chatId, anchor: s.anchor, startedAt: s.createdAt, config, now });
+    const stats = turnStats(readConversation(deps.dataDir, epoch.anchor, s.sessionId, epoch.startedAt));
     const action = decide(epoch, { alive: true, busy: s.busy, stats }, now);
     if (action.kind === 'bump') deps.epochs.bump(s.sessionId, action.lastUserAt, now);
     else if (action.kind === 'record') epoch = deps.epochs.recordCompletion(s.sessionId, {

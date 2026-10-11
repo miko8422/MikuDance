@@ -50,11 +50,11 @@ function clip(s: string, max: number): string {
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 }
 
-export function formatConversation(conv: ConvMessage[], budget = CONVERSATION_BUDGET): string {
+export function formatConversation(conv: ConvMessage[], budget = CONVERSATION_BUDGET, userLabel = 'USER'): string {
   const lines: string[] = [];
   let used = 0;
   for (const m of [...conv].reverse()) {
-    const line = `[${new Date(m.at).toISOString().slice(0, 16)}] ${m.role === 'user' ? 'USER' : 'MANAGERBOT'}: ${clip(m.text, 3000)}`;
+    const line = `[${new Date(m.at).toISOString().slice(0, 16)}] ${m.role === 'user' ? userLabel : 'MANAGERBOT'}: ${clip(m.text, 3000)}`;
     if (used + line.length > budget) break;
     lines.unshift(line);
     used += line.length;
@@ -62,12 +62,16 @@ export function formatConversation(conv: ConvMessage[], budget = CONVERSATION_BU
   return lines.join('\n');
 }
 
-export function curatorPrompt(input: { userName: string; memories: MemoryEntry[]; conversation: ConvMessage[] }): string {
+export function curatorPrompt(input: { userName: string; memories: MemoryEntry[]; conversation: ConvMessage[]; kind?: 'user' | 'group' }): string {
   const memories = input.memories.length
     ? input.memories.map(m => `- id=${m.memId} topic=${m.topic}: ${m.text}`).join('\n')
     : '(empty)';
-  return `You maintain the long-term memory of ManagerBot, a personal assistant, for ONE user: ${input.userName}.
-A conversation session just ended. Read it and return (1) edits to this user's memory bank and (2) a handoff for the next session.
+  const group = input.kind === 'group';
+  const who = group
+    ? `ONE group chat: ${input.userName}. Several team members share this chat and its memory; keep group-level knowledge (shared projects, conventions, decisions, the group's preferences) and do not record personal details about individual members`
+    : `ONE user: ${input.userName}`;
+  return `You maintain the long-term memory of ManagerBot, a personal assistant, for ${who}.
+A conversation session just ended. Read it and return (1) edits to this ${group ? 'group' : "user"}'s memory bank and (2) a handoff for the next session.
 
 ## What belongs in memory (keep it small and clean)
 KEEP only durable knowledge that came up in the conversation itself:
@@ -89,10 +93,10 @@ For the next session, which starts with NO memory of this one: summary (2–4 se
 ${memories}
 
 ## Conversation (oldest first)
-${formatConversation(input.conversation)}`;
+${formatConversation(input.conversation, undefined, group ? 'MEMBER' : 'USER')}`;
 }
 
-export async function curate(run: AgentRunner, input: { cwd: string; userName: string; memories: MemoryEntry[]; conversation: ConvMessage[]; engine?: 'codex' | 'claude-code' }): Promise<CuratorResult> {
+export async function curate(run: AgentRunner, input: { cwd: string; userName: string; memories: MemoryEntry[]; conversation: ConvMessage[]; kind?: 'user' | 'group'; engine?: 'codex' | 'claude-code' }): Promise<CuratorResult> {
   const text = await run({ engine: input.engine, cwd: input.cwd, prompt: curatorPrompt(input), schema: CURATOR_SCHEMA as unknown as Record<string, unknown> });
   const result = parseJsonAnswer<CuratorResult>(text);
   if (!result || !Array.isArray(result.memory_ops) || !result.handoff) throw new Error('curator returned malformed output');

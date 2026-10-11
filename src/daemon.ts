@@ -21348,20 +21348,21 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
 export const __testOnly_notifyOrdinaryIngressFailure = notifyOrdinaryIngressFailure;
 
 /**
- * manager_bot (multi-user): only registered team members get a ManagerBot DM
- * session, and each one's DM is bound to their own ManagerBot folder (rules,
- * memory, handoff) before the session spawns. Other bots / chat types pass.
+ * manager_bot (multi-user): only registered profiles get a ManagerBot session —
+ * a team member in their DM, or a registered group chat (one shared profile).
+ * The chat is bound to the profile's own folder (rules, memory, handoff)
+ * before the session spawns. Other bots pass through untouched.
  */
-async function managerDmGate(data: any, ctx: RoutingContext): Promise<boolean> {
+async function managerChatGate(data: any, ctx: RoutingContext): Promise<boolean> {
   let cfg;
   try { cfg = getBot(ctx.larkAppId).config; } catch { return true; }
-  if (cfg.manager !== true || ctx.chatType !== 'p2p') return true;
+  if (cfg.manager !== true) return true;
   if (data?.sender?.sender_type && data.sender.sender_type !== 'user') return true;
   const { UserStore } = await import('./manager/users.js');
   const { MemoryStore } = await import('./manager/memory.js');
   const { EpochStore } = await import('./manager/lifecycle.js');
   const { defaultRegistryPath } = await import('./manager/registry.js');
-  const { managerIngress } = await import('./manager/ingress.js');
+  const { managerIngress, groupIngress } = await import('./manager/ingress.js');
   const { writeUserFolder } = await import('./manager/workspace.js');
   const { bindOncall } = await import('./services/oncall-store.js');
   const dbPath = defaultRegistryPath(config.session.dataDir);
@@ -21369,26 +21370,27 @@ async function managerDmGate(data: any, ctx: RoutingContext): Promise<boolean> {
   const memory = new MemoryStore(dbPath);
   const epochs = new EpochStore(dbPath);
   try {
-    const result = await managerIngress(
-      { unionId: data?.sender?.sender_id?.union_id, openId: data?.sender?.sender_id?.open_id },
-      ctx.chatId,
-      {
-        users,
-        resolveContacts: async (contacts) => (await resolveAllowedUsersWithMap(ctx.larkAppId, contacts)).map,
-        currentBinding: (chatId) => findOncallChat(ctx.larkAppId, chatId)?.workingDir,
-        bindChat: async (chatId, folder) => {
-          const r = await bindOncall(ctx.larkAppId, chatId, folder);
-          if (!r.ok) throw new Error(`could not bind ManagerBot DM to ${folder}: ${r.reason}`);
-        },
-        prepareFolder: (user) => writeUserFolder(user, { dataDir: config.session.dataDir, managerAppId: ctx.larkAppId, memory, epochs }),
-        notify: async (text) => { await replyMessage(ctx.larkAppId, ctx.messageId, JSON.stringify({ text }), 'text'); },
-        now: Date.now,
+    const deps = {
+      users,
+      resolveContacts: async (contacts: string[]) => (await resolveAllowedUsersWithMap(ctx.larkAppId, contacts)).map,
+      currentBinding: (chatId: string) => findOncallChat(ctx.larkAppId, chatId)?.workingDir,
+      bindChat: async (chatId: string, folder: string) => {
+        const r = await bindOncall(ctx.larkAppId, chatId, folder);
+        if (!r.ok) throw new Error(`could not bind ManagerBot chat to ${folder}: ${r.reason}`);
       },
-    );
-    if (!result.allowed) logger.info(`[manager] refused ${result.reason} DM in ${ctx.chatId}`);
+      prepareFolder: (user: import('./manager/users.js').ManagerUser) => writeUserFolder(user, { dataDir: config.session.dataDir, managerAppId: ctx.larkAppId, memory, epochs }),
+      notify: async (text: string) => { await replyMessage(ctx.larkAppId, ctx.messageId, JSON.stringify({ text }), 'text'); },
+      chatName: async (chatId: string) => (await getChatNameAndMode(ctx.larkAppId, chatId))?.name ?? undefined,
+      now: Date.now,
+    } satisfies import('./manager/ingress.js').IngressDeps;
+    // DM: the sender is the profile. Group: the registered group is one shared profile.
+    const result = ctx.chatType === 'p2p'
+      ? await managerIngress({ unionId: data?.sender?.sender_id?.union_id, openId: data?.sender?.sender_id?.open_id }, ctx.chatId, deps)
+      : await groupIngress(ctx.chatId, deps);
+    if (!result.allowed) logger.info(`[manager] refused ${result.reason} ${ctx.chatType === 'p2p' ? 'DM' : 'group'} ${ctx.chatId}`);
     return result.allowed;
   } catch (err) {
-    logger.warn(`[manager] DM gate failed: ${err instanceof Error ? err.message : String(err)}`);
+    logger.warn(`[manager] chat gate failed: ${err instanceof Error ? err.message : String(err)}`);
     return false;
   } finally {
     users.close(); memory.close(); epochs.close();
@@ -21396,7 +21398,7 @@ async function managerDmGate(data: any, ctx: RoutingContext): Promise<boolean> {
 }
 
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
-  if (!(await managerDmGate(data, ctx))) return;
+  if (!(await managerChatGate(data, ctx))) return;
   ctx.ingressAdmission ??= { admitted: false };
   if (getBot(ctx.larkAppId).config.codexInstancePool) {
     const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.anchor}`;
@@ -23649,7 +23651,7 @@ async function handleThreadReply(
   // before entering it so two same-anchor deliveries can never invert while
   // quota/resource/sender preparation awaits. Synthetic keys share the same
   // lock registry without occupying or mutating an active-session slot.
-  if (!(await managerDmGate(data, ctx))) return;
+  if (!(await managerChatGate(data, ctx))) return;
   const deliveryKey = `\u0000thread-delivery:${ctx.larkAppId}:${ctx.scope}:${ctx.runtimeRoutingAnchor ?? ctx.anchor}`;
   ctx.ingressAdmission ??= { admitted: false };
   return withActiveSessionKeyLock(
@@ -28059,7 +28061,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (ticking) return;
         ticking = true;
         try {
-          const results = await mgr.syncRegistry(mgr.registry, dataDir);
+          const results = await mgr.syncRegistry(mgr.registry, dataDir, id => mgr.users.byExecutor(id)?.userId);
           const failed = results.filter(r => !r.ok);
           if (failed.length) logger.warn(`[manager] registry sync: ${failed.map(f => `${f.larkAppId}: ${f.error}`).join('; ')}`);
 
@@ -28072,7 +28074,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               runAgent: mgr.runAgentJob,
               cwd: user ? mgr.userFolder(user) : dataDir,
               persona: mgr.personaText(dataDir, appId, f.watch.chatId),
-              recipientOpenId: user?.openId ?? getOwnerOpenId(appId),
+              // A member: buzz them. A group: buzz its chosen members (if any).
+              recipientOpenIds: !user
+                ? [getOwnerOpenId(appId)].filter((x): x is string => !!x)
+                : user.kind === 'group'
+                  ? (user.settings.notify ?? []).map(id => mgr.users.get(id)?.openId).filter((x): x is string => !!x)
+                  : [user.openId].filter((x): x is string => !!x),
               post: markdown => mgr.post(f.watch.chatId, markdown),
               react: mgr.react,
               urgent: (messageId, openIds) => mgr.urgentMessage(appId, messageId, openIds, 'app'),
@@ -28084,6 +28091,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const live = mgr.liveDs().map(ds => ({
             sessionId: ds.session.sessionId,
             chatId: ds.chatId,
+            anchor: ds.scope === 'thread' ? ds.session.rootMessageId : ds.chatId,
             createdAt: Date.parse(ds.session.createdAt) || ds.spawnedAt,
             busy: mgr.isBusy(ds),
           }));

@@ -182,6 +182,9 @@ export class ManagerRegistry {
     for (const ddl of ['ALTER TABLE sessions ADD COLUMN owner_user TEXT', 'ALTER TABLE watches ADD COLUMN user_id TEXT']) {
       try { this.db.exec(ddl); } catch { /* already migrated */ }
     }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL,
+      action TEXT NOT NULL, target TEXT, detail TEXT, ok INTEGER NOT NULL)`);
   }
 
   close(): void { this.db.close(); }
@@ -264,7 +267,7 @@ export class ManagerRegistry {
    * mentions were deleted from botmux: keep them, flagged missing (closed rows
    * beyond the digest's recent-closed window are left untouched).
    */
-  applyDigest(larkAppId: string, digests: SessionDigest[], observedAt = Date.now()): { upserted: number; missing: number } {
+  applyDigest(larkAppId: string, digests: SessionDigest[], observedAt = Date.now(), owner?: string): { upserted: number; missing: number } {
     const seen = new Set<string>();
     let upserted = 0;
     for (const d of digests) {
@@ -305,6 +308,8 @@ export class ManagerRegistry {
         );
       upserted++;
     }
+    // Sessions on a profile's own executor belong to that profile.
+    if (owner) this.db.prepare('UPDATE sessions SET owner_user=? WHERE lark_app_id=? AND owner_user IS NULL').run(owner, larkAppId);
     const oldestClosedInDigest = Math.min(...digests.filter(d => !d.alive && d.closedAt).map(d => d.closedAt!), Number.POSITIVE_INFINITY);
     const known = this.db.prepare('SELECT session_id, alive, closed_at FROM sessions WHERE lark_app_id=? AND missing=0').all(larkAppId) as Array<Record<string, unknown>>;
     let missing = 0;
@@ -356,6 +361,21 @@ export class ManagerRegistry {
     const rows = this.db.prepare(`SELECT * FROM sessions WHERE ${where.join(' AND ')}
       ORDER BY alive DESC, COALESCE(last_activity_at, created_at, 0) DESC LIMIT ?`).all(...params, limit) as Array<Record<string, unknown>>;
     return rows.map(rowToSession);
+  }
+
+  // ─── audit ─────────────────────────────────────────────────────────────────
+
+  audit(actor: string, action: string, target?: string, detail?: string, ok = true, now = Date.now()): void {
+    this.db.prepare('INSERT INTO audit(at, actor, action, target, detail, ok) VALUES(?,?,?,?,?,?)')
+      .run(now, actor, action, target ?? null, detail ? detail.slice(0, 500) : null, ok ? 1 : 0);
+  }
+
+  auditLog(filter: { actor?: string; limit?: number } = {}): Array<{ at: number; actor: string; action: string; target?: string; detail?: string; ok: boolean }> {
+    const limit = Math.max(1, Math.min(500, filter.limit ?? 50));
+    const rows = (filter.actor
+      ? this.db.prepare('SELECT * FROM audit WHERE actor=? ORDER BY id DESC LIMIT ?').all(filter.actor, limit)
+      : this.db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(limit)) as Array<Record<string, unknown>>;
+    return rows.map(r => ({ at: Number(r.at), actor: String(r.actor), action: String(r.action), target: str(r.target), detail: str(r.detail), ok: Number(r.ok) === 1 }));
   }
 
   // ─── watches ───────────────────────────────────────────────────────────────

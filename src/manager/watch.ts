@@ -83,8 +83,8 @@ export interface WatchDeliveryDeps {
   /** Folder of the watcher's ManagerBot (the job runs read-only there). */
   cwd: string;
   persona: string;
-  /** open_id (manager app) of the user who set the watch. */
-  recipientOpenId?: string;
+  /** open_ids (manager app) to buzz: the member who set it, or a group's notify list. */
+  recipientOpenIds: string[];
   /** Post markdown to the watch's chat; returns the message id. */
   post(markdown: string): Promise<string>;
   react(messageId: string, emoji: string): Promise<void>;
@@ -107,11 +107,11 @@ export async function deliverFiredWatch(registry: Pick<ManagerRegistry, 'setWatc
     messageId = await deps.post(watchFallbackText(f));
     outcome = `fallback ${messageId} (${err instanceof Error ? err.message : String(err)})`;
   }
-  if (deps.recipientOpenId) {
-    try { await deps.urgent(messageId, [deps.recipientOpenId]); outcome += ', buzzed'; }
+  if (deps.recipientOpenIds.length) {
+    try { await deps.urgent(messageId, deps.recipientOpenIds); outcome += ', buzzed'; }
     catch (err) { outcome += `, buzz failed: ${err instanceof Error ? err.message : String(err)}`; }
   } else {
-    outcome += ', not buzzed (watcher unknown)';
+    outcome += ', not buzzed (no recipient)';
   }
   registry.setWatchDelivery(f.watch.watchId, outcome);
   deps.log(`[manager] watch ${f.watch.watchId} (${f.kind}): ${outcome}`);

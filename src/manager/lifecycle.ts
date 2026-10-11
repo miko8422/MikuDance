@@ -60,9 +60,10 @@ function isConversationTurn(turnId: unknown): boolean {
   return typeof turnId !== 'string' || !/^(schedule:|trg_|trigger:|watch:)/.test(turnId);
 }
 
-export function readConversation(dataDir: string, chatId: string, sessionId: string, sinceMs: number): ConvMessage[] {
+/** `anchor` is the chat id for chat-scope sessions, the topic root id for thread-scope ones. */
+export function readConversation(dataDir: string, anchor: string, sessionId: string, sinceMs: number): ConvMessage[] {
   const out: ConvMessage[] = [];
-  const queue = join(dataDir, 'queues', `${chatId}.jsonl`);
+  const queue = join(dataDir, 'queues', `${anchor}.jsonl`);
   if (existsSync(queue)) {
     for (const line of readFileSync(queue, 'utf8').split('\n')) {
       if (!line.trim()) continue;
@@ -127,6 +128,8 @@ export interface Epoch {
   sessionId: string;
   userId: string;
   chatId: string;
+  /** Queue key of the conversation (chat id, or topic root for thread scope). */
+  anchor: string;
   startedAt: number;
   lastUserAt: number;
   lastReplyAt: number;
@@ -179,7 +182,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
 
 function rowToEpoch(r: Record<string, unknown>): Epoch {
   return {
-    sessionId: String(r.session_id), userId: String(r.user_id), chatId: String(r.chat_id),
+    sessionId: String(r.session_id), userId: String(r.user_id), chatId: String(r.chat_id), anchor: String(r.anchor ?? r.chat_id),
     startedAt: Number(r.started_at), lastUserAt: Number(r.last_user_at), lastReplyAt: Number(r.last_reply_at),
     requestLength: Number(r.request_length), executionSeconds: Number(r.execution_seconds),
     initialScore: Number(r.initial_score), dueAt: Number(r.due_at),
@@ -198,6 +201,7 @@ export class EpochStore {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = openDatabaseSyncOrThrow(path);
     this.db.exec(SCHEMA);
+    try { this.db.exec('ALTER TABLE epochs ADD COLUMN anchor TEXT'); } catch { /* already migrated */ }
   }
 
   close(): void { this.db.close(); }
@@ -207,10 +211,10 @@ export class EpochStore {
     return r ? rowToEpoch(r) : undefined;
   }
 
-  ensure(input: { sessionId: string; userId: string; chatId: string; startedAt: number; config: RetentionConfig; now?: number }): Epoch {
+  ensure(input: { sessionId: string; userId: string; chatId: string; anchor?: string; startedAt: number; config: RetentionConfig; now?: number }): Epoch {
     const now = input.now ?? Date.now();
-    this.db.prepare(`INSERT OR IGNORE INTO epochs(session_id, user_id, chat_id, started_at, config, state, updated_at)
-      VALUES(?,?,?,?,?,'active',?)`).run(input.sessionId, input.userId, input.chatId, input.startedAt, JSON.stringify(input.config), now);
+    this.db.prepare(`INSERT OR IGNORE INTO epochs(session_id, user_id, chat_id, anchor, started_at, config, state, updated_at)
+      VALUES(?,?,?,?,?,?,'active',?)`).run(input.sessionId, input.userId, input.chatId, input.anchor ?? input.chatId, input.startedAt, JSON.stringify(input.config), now);
     return this.get(input.sessionId)!;
   }
 

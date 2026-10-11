@@ -17995,7 +17995,10 @@ async function spawnCli(
     // for that deferred park.
     lastCliExitCode = code;
     lastCliExitSignal = signal;
-    const canParkDiagnostic = !lastInitConfig?.adoptMode && effectiveBackendType === 'tmux' && !!sessionId;
+    // Never for sandboxed sessions: the diagnostic pane is a plain host login
+    // shell (outside sandbox-exec / bwrap) served on the writable web terminal,
+    // which would hand the session's user an unsandboxed shell.
+    const canParkDiagnostic = !lastInitConfig?.adoptMode && !lastInitConfig?.sandbox && effectiveBackendType === 'tmux' && !!sessionId;
     // Inputs written but not yet consumed (no idle since the write) die with
     // the CLI — codex crashing mid-submit never records them, and the fresh
     // respawn comes up empty. Stash them so the next spawnCli re-queues and

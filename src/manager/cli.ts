@@ -18,6 +18,8 @@ import { MemoryStore, MEMORY_TOPICS, renderMemory } from './memory.js';
 import { EpochStore } from './lifecycle.js';
 import { RoutineStore, DIGEST_BLOCKS, parseHhMm } from './routines.js';
 import { writeUserFolder } from './workspace.js';
+import { spawn } from 'node:child_process';
+import { ensureExecutor, isExecutorCli, removeExecutors, syncExecutors, EXECUTOR_CLIS, type ExecutorDeps } from './executors.js';
 import { isValidRoleProfileId, listRoleProfileEntries, listRoleProfiles, writeRoleProfileEntry } from '../services/role-profile-store.js';
 
 const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot's tool)
@@ -41,6 +43,10 @@ const USAGE = `botmux manager — manage Codex sessions across bots (manager_bot
   digest status | run | set [--time HH:MM] [--blocks x,ainews,hn,papers,github] [--on|--off]
   users list | add <id> --contact C [--name N] [--admin] [--roots A,B] | show | remove <id> --yes
         | suspend | activate | role <id> admin|member | roots <id> --add DIR|--remove DIR | persona <id> <profile>
+        | sandbox <id> on|off
+  groups list | pending | add <id> --chat oc_… [--name N] [--roots A,B] [--notify u1,u2] | show | remove <id> --yes | roots | persona | notify <id> u1,u2
+  audit [--actor ID] [--limit N]
+  launch … [--cli codex|claude-code]   runs on the caller's own sandboxed executor
   (from a host terminal you act as admin; --as <user> acts for a user, --all shows everyone's)
   setup --env-file F [--executor APP_ID] [--role-cards DIR] [--role PROFILE] [--keep-executor-feishu]`;
 
@@ -51,7 +57,7 @@ interface Args { positional: string[]; flags: Map<string, string | true>; }
 const VALUE_FLAGS = new Set(['--project', '--cwd', '--closed-days', '--task', '--task-file', '--title', '--model',
   '--reasoning-effort', '--env-file', '--executor', '--role-cards', '--role', '--note', '--chat-id',
   '--days', '--limit', '--topic', '--author', '--message', '--source', '--max', '--category',
-  '--contact', '--name', '--roots', '--as', '--time', '--blocks', '--add', '--remove']);
+  '--contact', '--name', '--roots', '--as', '--time', '--blocks', '--add', '--remove', '--chat', '--notify', '--cli', '--actor']);
 
 export function parseManagerArgs(argv: readonly string[]): Args | { error: string } {
   const out: Args = { positional: [], flags: new Map() };
@@ -215,6 +221,39 @@ interface Caller {
 
 function openUsers(): UserStore { return new UserStore(defaultRegistryPath(dataDir())); }
 
+/** Registry sync where each profile's own executors stamp ownership. */
+async function syncAll(registry: ManagerRegistry): Promise<DaemonSyncResult[]> {
+  const users = openUsers();
+  try { return await syncRegistry(registry, dataDir(), id => users.byExecutor(id)?.userId); }
+  finally { users.close(); }
+}
+
+/** Run another `botmux` subcommand (start-bot / stop-bot) with this same CLI. */
+function runBotmux(args: string[]): Promise<void> {
+  const entry = process.argv[1];
+  const [bin, argv] = entry && /cli\.(js|ts)$/.test(entry) ? [process.execPath, [entry, ...args]] : ['botmux', args];
+  return new Promise((resolveRun, reject) => {
+    const child = spawn(bin, argv, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', c => { err += String(c); });
+    child.on('error', reject);
+    child.on('exit', code => code === 0 ? resolveRun() : reject(new Error(`botmux ${args.join(' ')} failed: ${err.trim().split('\n').pop() ?? code}`)));
+  });
+}
+
+function executorDeps(users: UserStore): ExecutorDeps {
+  return {
+    botsPath: botsConfigPath(),
+    users,
+    startBot: id => runBotmux(['start-bot', id]),
+    restartBot: async id => { await runBotmux(['stop-bot', id]).catch(() => {}); await runBotmux(['start-bot', id]); },
+    isOnline: id => !!findOnlineDaemon(id, dataDir()),
+    sleep: ms => new Promise(res => setTimeout(res, ms)),
+  };
+}
+
+function actorOf(c: Caller): string { return c.user?.userId ?? 'host-admin'; }
+
 /**
  * Who is calling. A ManagerBot session is identified by its DM chat, which is
  * bound to exactly one registered user. A plain host terminal acts as admin
@@ -273,7 +312,7 @@ async function withCaller<T>(args: Args, fn: (c: Caller, registry: ManagerRegist
 
 async function cmdList(args: Args): Promise<number> {
   return withCaller(args, async (caller, registry) => {
-    const synced = await syncRegistry(registry, dataDir());
+    const synced = await syncAll(registry);
     const days = Number(flag(args, '--closed-days') ?? 7);
     const cwd = flag(args, '--cwd');
     const sessions = registry.list({
@@ -291,7 +330,7 @@ async function cmdList(args: Args): Promise<number> {
 
 async function cmdShow(args: Args): Promise<number> {
   return withCaller(args, async (caller, registry) => {
-    const synced = await syncRegistry(registry, dataDir());
+    const synced = await syncAll(registry);
     const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     const text = [
       `${s.alive ? '●' : '○'} ${s.title || '(untitled)'}  [${s.alive ? s.runtime ?? 'alive' : 'closed'}]`,
@@ -357,8 +396,18 @@ async function cmdLaunch(args: Args): Promise<number> {
   const title = (flag(args, '--title') ?? task.split('\n')[0]!).trim().slice(0, 80);
 
   const bots = readBots();
-  const executor = daemonFor(executorId(bots));
-  return withCaller(args, async (caller, registry) => {
+  return withCaller(args, async (caller, registry, users) => {
+    // Profiles run on their own sandboxed executor; the host admin (and
+    // profiles with sandbox off) use the shared executor.
+    const cli = flag(args, '--cli') ?? caller.user?.settings.defaultCli ?? 'codex';
+    let executor: OnlineDaemonInfo;
+    if (caller.user && caller.user.settings.sandbox !== false) {
+      if (!isExecutorCli(cli)) throw new Error(`--cli must be one of ${EXECUTOR_CLIS.join(', ')}`);
+      executor = daemonFor(await ensureExecutor(caller.user, cli, executorDeps(users)));
+    } else {
+      executor = daemonFor(executorId(bots));
+      if (flag(args, '--cli') && executor.cliId && executor.cliId !== cli) throw new Error(`the shared executor runs ${executor.cliId}, not ${cli}`);
+    }
     // A user's sessions may only run inside that user's workspace folders.
     if (caller.user) {
       const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -366,7 +415,7 @@ async function cmdLaunch(args: Args): Promise<number> {
         throw new Error(`${cwd} is outside ${caller.user.name}'s workspace (${caller.user.roots.join(', ') || 'none'}); ask an admin to add it`);
       }
     }
-    await syncRegistry(registry, dataDir());
+    await syncAll(registry);
     const { project } = registry.resolveProject(cwd);
     const aliveHere = registry.list({ cwd, alive: true, owner: ownerOf(caller) });
     // Guard against an accidental double launch (e.g. a retried command).
@@ -405,18 +454,20 @@ async function cmdLaunch(args: Args): Promise<number> {
         ? `\nAlready alive in this folder (${others.length}):\n${others.map(sessionLine).join('\n')}`
         : '\nNo other alive sessions in this folder.',
     ].join('\n');
-    print(json, { ok: true, sessionId, project, cwd, title, terminalUrl: link.url, linkError: link.error, aliveInFolder: others }, text);
+    registry.audit(actorOf(caller), 'launch', sessionId, `${executor.larkAppId} ${cwd} — ${title}`);
+    print(json, { ok: true, sessionId, project, cwd, title, executor: executor.larkAppId, terminalUrl: link.url, linkError: link.error, aliveInFolder: others }, text);
     return 0;
   });
 }
 
 async function cmdLink(args: Args): Promise<number> {
   return withCaller(args, async (caller, registry) => {
-    await syncRegistry(registry, dataDir());
+    await syncAll(registry);
     const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) throw new Error(`session ${s.sessionId.slice(0, 8)} is closed; it has no terminal`);
     const link = await terminalLink(daemonFor(s.larkAppId), s.sessionId, 30_000);
     if (!link.url) throw new Error(`no terminal link for ${s.sessionId.slice(0, 8)}: ${link.error}`);
+    registry.audit(actorOf(caller), 'link', s.sessionId);
     print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId, terminalUrl: link.url }, `web terminal for ${s.sessionId.slice(0, 8)} "${s.title ?? ''}": ${link.url}`);
     return 0;
   });
@@ -424,7 +475,7 @@ async function cmdLink(args: Args): Promise<number> {
 
 async function cmdClose(args: Args): Promise<number> {
   return withCaller(args, async (caller, registry) => {
-    await syncRegistry(registry, dataDir());
+    await syncAll(registry);
     const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) {
       print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId, alreadyClosed: true }, `${s.sessionId.slice(0, 8)} is already closed.`);
@@ -433,6 +484,7 @@ async function cmdClose(args: Args): Promise<number> {
     const r = await ipc(daemonFor(s.larkAppId), 'POST', `/api/sessions/${encodeURIComponent(s.sessionId)}/close`, {});
     if (!r.body?.ok) throw new Error(`close failed: ${r.body?.error ?? `HTTP ${r.status}`}`);
     registry.markClosed(s.sessionId);
+    registry.audit(actorOf(caller), 'close', s.sessionId, s.title);
     print(args.flags.has('--json'), { ok: true, sessionId: s.sessionId }, `closed ${s.sessionId.slice(0, 8)} "${s.title ?? ''}".`);
     return 0;
   });
@@ -444,10 +496,11 @@ async function cmdWatch(args: Args): Promise<number> {
   return withCaller(args, async (caller, registry) => {
     const user = needUser(caller);
     if (!user.dmChatId) throw new Error(`${user.name} has not messaged ManagerBot yet, so there is no chat to alert`);
-    await syncRegistry(registry, dataDir());
+    await syncAll(registry);
     const s = resolveRef(registry, args.positional[0], ownerOf(caller));
     if (!s.alive) throw new Error(`session ${s.sessionId.slice(0, 8)} is already closed`);
     registry.addWatch({ watchId: randomUUID(), sessionId: s.sessionId, managerAppId: mgr.larkAppId, chatId: user.dmChatId, note: flag(args, '--note'), userId: user.userId });
+    registry.audit(actorOf(caller), 'watch', s.sessionId);
     const now = s.runtime === 'working' || s.runtime === 'starting' || s.runtime === 'analyzing'
       ? 'it is working now'
       : `it is ${s.runtime ?? 'idle'} now — the alert fires after its next finished turn`;
@@ -484,7 +537,7 @@ async function cmdProject(args: Args): Promise<number> {
   const sub = args.positional[0] ?? 'list';
   return withCaller(args, async (caller, registry) => {
     if (sub === 'list') {
-      await syncRegistry(registry, dataDir());
+      await syncAll(registry);
       const projects = registry.listProjects(ownerOf(caller));
       const text = projects.length === 0 ? 'No projects yet.' : projects.map(p =>
         `📁 ${p.project}${p.aliases.length ? ` (aka ${p.aliases.join(', ')})` : ''} — ${p.alive} alive, ${p.closed} closed, last activity ${ago(p.lastActivityAt)}\n${p.folders.map(f => `    ${f}`).join('\n')}`).join('\n');
@@ -514,8 +567,11 @@ async function cmdProject(args: Args): Promise<number> {
 function userLine(u: ManagerUser): string {
   const digest = u.settings.digest;
   return [
-    `${u.status === 'active' ? '●' : '○'} ${u.userId} (${u.name}) — ${u.role}${u.status === 'suspended' ? ', suspended' : ''}, team ${u.team}`,
-    `   contact: ${u.contact}${u.dmChatId ? `  dm: ${u.dmChatId}` : '  (has not messaged ManagerBot yet)'}`,
+    `${u.status === 'active' ? '●' : '○'} ${u.userId} (${u.name}) — ${u.kind === 'group' ? 'group' : u.role}${u.status === 'suspended' ? ', suspended' : ''}, team ${u.team}`,
+    u.kind === 'group'
+      ? `   chat: ${u.dmChatId}${u.settings.notify?.length ? `  alerts buzz: ${u.settings.notify.join(', ')}` : ''}`
+      : `   contact: ${u.contact}${u.dmChatId ? `  dm: ${u.dmChatId}` : '  (has not messaged ManagerBot yet)'}`,
+    `   executors: ${Object.entries(u.settings.executors ?? {}).map(([c, a]) => `${c}=${a}`).join(', ') || '(none yet)'}${u.settings.sandbox === false ? '  [sandbox off: uses the shared executor]' : ''}`,
     `   workspace: ${u.roots.join(', ') || '(none)'}`,
     `   persona: ${u.settings.persona ?? '(bot default)'}  daily brief: ${digest?.enabled ? `on at ${digest.time} [${digest.blocks.join(', ')}]` : 'off'}`,
   ].join('\n');
@@ -527,7 +583,7 @@ async function cmdUsers(args: Args): Promise<number> {
   return withCaller(args, async (caller, _registry, users) => {
     needAdmin(caller);
     if (sub === 'list') {
-      const all = users.list();
+      const all = users.list().filter(u => u.kind === 'user');
       print(json, { ok: true, users: all }, all.length ? all.map(userLine).join('\n') : 'No users yet. Add one: botmux manager users add <id> --contact <email|phone|on_…>');
       return 0;
     }
@@ -540,6 +596,7 @@ async function cmdUsers(args: Args): Promise<number> {
       const roots = flag(args, '--roots')?.split(',').map(r => resolve(expandHome(r.trim()))).filter(Boolean);
       const user = users.add({ userId: id, name: flag(args, '--name'), contact, role: args.flags.has('--admin') ? 'admin' : 'member', roots });
       refreshUserFolder(user);
+      _registry.audit(actorOf(caller), 'users.add', id, contact);
       print(json, { ok: true, user }, `added\n${userLine(user)}\nThey can now DM ManagerBot; their first message links their chat.`);
       return 0;
     }
@@ -549,8 +606,9 @@ async function cmdUsers(args: Args): Promise<number> {
     if (sub === 'show') { print(json, { ok: true, user }, userLine(user)); return 0; }
     else if (sub === 'remove') {
       if (!args.flags.has('--yes')) throw new Error(`this removes ${id}'s registration (their memory and history stay on disk); re-run with --yes`);
-      users.remove(id);
-      print(json, { ok: true }, `removed ${id}. Their ManagerBot chat is refused from now on.`);
+      await dropProfile(user, users);
+      _registry.audit(actorOf(caller), 'users.remove', id);
+      print(json, { ok: true }, `removed ${id}. Their ManagerBot chat is refused from now on; their executors were stopped.`);
       return 0;
     }
     else if (sub === 'suspend') next = users.update(id, { status: 'suspended' });
@@ -566,13 +624,98 @@ async function cmdUsers(args: Args): Promise<number> {
       if (add) roots = [...new Set([...roots, resolve(expandHome(add))])];
       if (remove) roots = roots.filter(r => r !== resolve(expandHome(remove)));
       next = users.update(id, { roots });
+      if (next.settings.sandbox !== false) await syncExecutors(next, executorDeps(users));
+    } else if (sub === 'sandbox') {
+      const mode = args.positional[1];
+      if (mode !== 'on' && mode !== 'off') throw new Error('usage: botmux manager users sandbox <id> on|off');
+      next = users.update(id, { settings: { ...user.settings, sandbox: mode === 'on' } });
+    } else if (sub === 'notify') {
+      if (user.kind !== 'group') throw new Error('notify is for groups: who gets buzzed for the group\'s watch alerts');
+      const ids = (args.positional[1] ?? '').split(',').map(x => x.trim()).filter(Boolean);
+      for (const m of ids) if (!users.get(m)) throw new Error(`unknown user ${m}`);
+      next = users.update(id, { settings: { ...user.settings, notify: ids } });
     } else if (sub === 'persona') {
       const profile = args.positional[1];
       if (!profile) throw new Error('usage: botmux manager users persona <id> <role-profile>');
       next = users.update(id, { settings: { ...user.settings, persona: profile === 'default' ? undefined : profile } });
-    } else throw new Error(`unknown users subcommand: ${sub}`);
+    } else throw new Error(`unknown ${user.kind === 'group' ? 'groups' : 'users'} subcommand: ${sub}`);
     refreshUserFolder(next);
+    _registry.audit(actorOf(caller), `users.${sub}`, id, args.positional.slice(1).join(' ') || undefined);
     print(json, { ok: true, user: next }, userLine(next));
+    return 0;
+  });
+}
+
+/** Unregister a profile: stop + remove its executors, unbind a group chat, delete the row. */
+async function dropProfile(user: ManagerUser, users: UserStore): Promise<void> {
+  // Stop first: `stop-bot` only knows bots still listed in bots.json.
+  for (const appId of Object.values(user.settings.executors ?? {})) await runBotmux(['stop-bot', appId]).catch(() => {});
+  await removeExecutors(user, botsConfigPath());
+  if (user.kind === 'group' && user.dmChatId) await bindChatOnManager(user.dmChatId, undefined).catch(() => {});
+  users.remove(user.userId);
+}
+
+/** Bind (or with no folder, unbind) a chat to a folder on the manager daemon (also opens talk to the whole group). */
+async function bindChatOnManager(chatId: string, folder: string | undefined): Promise<void> {
+  const mgr = managerBot(readBots());
+  if (!mgr) throw new Error('no manager bot configured');
+  const daemon = daemonFor(mgr.larkAppId);
+  // PUT/DELETE /api/oncall/:chatId on the manager daemon (ipc() only speaks GET/POST).
+  const response = await fetchDaemonIpc(daemon.ipcPort, `/api/oncall/${encodeURIComponent(chatId)}`, {
+    method: folder ? 'PUT' : 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: folder ? JSON.stringify({ workingDir: folder }) : undefined,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; reason?: string };
+  if (!body.ok) throw new Error(`could not ${folder ? 'bind' : 'unbind'} chat ${chatId}: ${body.error ?? body.reason ?? `HTTP ${response.status}`}`);
+}
+
+async function cmdGroups(args: Args): Promise<number> {
+  const sub = args.positional[0] ?? 'list';
+  const json = args.flags.has('--json');
+  if (sub !== 'add' && sub !== 'list' && sub !== 'pending') {
+    // show / remove / suspend / activate / roots / persona / notify / sandbox: same as users.
+    return cmdUsers(args);
+  }
+  return withCaller(args, async (caller, registry, users) => {
+    needAdmin(caller);
+    if (sub === 'list') {
+      const groups = users.list().filter(u => u.kind === 'group');
+      print(json, { ok: true, groups }, groups.length ? groups.map(userLine).join('\n') : 'No groups yet. See `botmux manager groups pending` for chats that asked.');
+      return 0;
+    }
+    if (sub === 'pending') {
+      const pending = users.pendingChats();
+      print(json, { ok: true, pending }, pending.length
+        ? pending.map(p => `${p.chatId}  ${p.name ?? '(unnamed)'}  last asked ${ago(p.lastSeen)}`).join('\n')
+        : 'No unregistered group has asked yet.');
+      return 0;
+    }
+    const id = args.positional[1];
+    const chatId = flag(args, '--chat');
+    if (!id || !chatId) throw new Error('usage: botmux manager groups add <group-id> --chat oc_… [--name N] [--roots A,B] [--notify user1,user2]');
+    if (!isValidUserId(id)) throw new Error('group id: lowercase letters, digits, _ or -, 2–32 chars, starting with a letter');
+    const name = flag(args, '--name') ?? users.pendingChats().find(p => p.chatId === chatId)?.name;
+    const roots = flag(args, '--roots')?.split(',').map(r => resolve(expandHome(r.trim()))).filter(Boolean);
+    let group = users.addGroup({ groupId: id, chatId, name, roots });
+    const notify = flag(args, '--notify')?.split(',').map(x => x.trim()).filter(Boolean);
+    if (notify?.length) group = users.update(id, { settings: { ...group.settings, notify } });
+    refreshUserFolder(group);
+    await bindChatOnManager(chatId, (await import('./users.js')).userFolder(group));
+    registry.audit(actorOf(caller), 'groups.add', id, chatId);
+    print(json, { ok: true, group }, `registered\n${userLine(group)}\nEveryone in this group can now talk to ManagerBot there; it's one shared profile.`);
+    return 0;
+  });
+}
+
+async function cmdAudit(args: Args): Promise<number> {
+  return withCaller(args, async (caller, registry) => {
+    const actor = caller.scoped ? caller.user?.userId : flag(args, '--actor');
+    const rows = registry.auditLog({ actor, limit: Number(flag(args, '--limit') ?? 50) });
+    print(args.flags.has('--json'), { ok: true, audit: rows }, rows.length
+      ? rows.map(r => `${new Date(r.at).toISOString().slice(0, 16)} ${r.actor} ${r.action}${r.target ? ` ${r.target}` : ''}${r.detail ? ` — ${r.detail}` : ''}${r.ok ? '' : ' (failed)'}`).join('\n')
+      : 'Nothing audited yet.');
     return 0;
   });
 }
@@ -662,7 +805,7 @@ async function cmdDigest(args: Args): Promise<number> {
 async function cmdSync(args: Args): Promise<number> {
   const registry = openRegistry();
   try {
-    const results = await syncRegistry(registry, dataDir());
+    const results = await syncAll(registry);
     print(args.flags.has('--json'), { ok: true, results }, results.map(r => `${r.ok ? '✓' : '✗'} ${r.botName ?? r.larkAppId}${r.manager ? ' (manager, skipped)' : ''}${r.ok ? ` ${r.sessions ?? 0} sessions${r.missing ? `, ${r.missing} gone` : ''}` : ` ${r.error}`}`).join('\n') || 'no daemon online');
     return results.every(r => r.ok) ? 0 : 1;
   } finally { registry.close(); }
@@ -818,6 +961,8 @@ export async function cmdManager(argv: readonly string[]): Promise<number> {
       }
       case 'project': case 'projects': return await cmdProject(args);
       case 'users': return await cmdUsers(args);
+      case 'groups': return await cmdGroups(args);
+      case 'audit': return await cmdAudit(args);
       case 'me': return await cmdMe(args);
       case 'memory': return await cmdMemory(args);
       case 'digest': return await cmdDigest(args);
