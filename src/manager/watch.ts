@@ -5,7 +5,7 @@
 // to the user who set the watch. If the brief job fails, a plain notice is
 // posted and buzzed instead, so the alert is never lost.
 import { parseJsonAnswer, type AgentRunner } from './agent-runner.js';
-import { resolveReactionEmoji } from '../im/lark/reaction-emoji.js';
+import { resolveReactionEmoji } from '../runtime/lark-reactions.js';
 import type { ManagerRegistry, RegistrySession, Watch, WatchFireKind } from './registry.js';
 
 /** Runtime states in which a session is not doing anything on its own. */

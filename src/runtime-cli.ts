@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { defaultRuntimeDataPath, ProviderRegistry, SqliteRuntimeStore } from './runtime/index.js';
 
 function dataPath(): string {
-  const explicit = process.env.MIKUBOT_RUNTIME_DATA;
-  return explicit ?? defaultRuntimeDataPath(join(homedir(), '.mikubot'));
+  const dataDir = process.env.MIKUBOT_RUNTIME_DATA_DIR ?? join(homedir(), '.mikubot');
+  return process.env.MIKUBOT_RUNTIME_DB ?? defaultRuntimeDataPath(dataDir);
 }
 
 const [command = 'health'] = process.argv.slice(2);

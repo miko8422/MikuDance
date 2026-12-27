@@ -1,4 +1,4 @@
-// `botmux manager news …` — manager_bot's X news tool. Collection itself is
+// `miku-runtime manager news …` — manager_bot's X news tool. Collection itself is
 // the user's twitter-daily-digest project (twscrape + their X session); this
 // layer archives results in news.sqlite and tracks what was delivered.
 import { spawn } from 'node:child_process';
@@ -8,9 +8,9 @@ import { join, resolve } from 'node:path';
 import { defaultNewsPath, NewsStore, type DigestFile, type NewsPost, type StoredTweet } from './news.js';
 import { FEED_SOURCES, fetchDailySource, searchArxiv, type FeedItem, type FeedSource } from './feeds.js';
 
-export const DEFAULT_NEWS_PROJECT = join(homedir(), '.botmux', 'chat-workspace', 'twitter-daily-digest');
+export const DEFAULT_NEWS_PROJECT = join(homedir(), '.mikubot', 'chat-workspace', 'twitter-daily-digest');
 
-const USAGE = `botmux manager news — X (Twitter) news for manager_bot
+const USAGE = `miku-runtime manager news — X (Twitter) news for manager_bot
 
   collect [--json]                 run today's digest, archive it, print picks not yet delivered
   posted <run-id>                  the brief for this run was sent (marks its picks delivered)
@@ -133,7 +133,7 @@ async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
     ...accountKeys.flatMap(k => [`### ${k}`, ...bySection.get(k)!.map(p => formatPost(p))]),
     picks.length === 0 ? 'Nothing new to deliver today.' : undefined,
     '',
-    `After the brief is sent: botmux manager news posted ${runId}`,
+    `After the brief is sent: miku-runtime manager news posted ${runId}`,
   ].filter(v => v !== undefined).join('\n');
   print(args.flags.has('--json'), { ok: true, runId, date, counts, picks, notices: file.notices ?? [], pendingRuns: pending }, text);
   return 0;
@@ -141,7 +141,7 @@ async function cmdCollect(store: NewsStore, args: Args): Promise<number> {
 
 async function cmdSearch(store: NewsStore, args: Args): Promise<number> {
   const query = args.positional.join(' ').trim();
-  if (!query) throw new Error('usage: botmux manager news search "<query>" [--live]');
+  if (!query) throw new Error('usage: miku-runtime manager news search "<query>" [--live]');
   const days = Number(flag(args, '--days') ?? 7);
   const limit = Number(flag(args, '--limit') ?? 20);
   const json = args.flags.has('--json');
@@ -179,12 +179,12 @@ async function cmdRecent(store: NewsStore, args: Args): Promise<number> {
 
 // ─── other sources ───────────────────────────────────────────────────────────
 
-const FEEDS_USAGE = `botmux manager feeds — AINews / Hacker News / papers / GitHub Trending (one block each)
+const FEEDS_USAGE = `miku-runtime manager feeds — AINews / Hacker News / papers / GitHub Trending (one block each)
 
   collect [--source ainews,hn,papers,github] [--json]   fetch, archive, print undelivered items per source
   posted <run-id>                                        the feed messages for this run were sent`;
 
-const ARXIV_USAGE = `botmux manager arxiv search "<words>" [--max N] [--category cs.CL] [--recent] [--json]
+const ARXIV_USAGE = `miku-runtime manager arxiv search "<words>" [--max N] [--category cs.CL] [--recent] [--json]
   words are AND-ed over title + abstract; --recent sorts newest first instead of by relevance`;
 
 export function formatFeedItem(item: FeedItem): string {
@@ -224,7 +224,7 @@ async function cmdFeeds(store: NewsStore, args: Args): Promise<number> {
   const json = args.flags.has('--json');
   if (sub === 'posted') {
     const runId = args.positional[0];
-    if (!runId) throw new Error('usage: botmux manager feeds posted <run-id>');
+    if (!runId) throw new Error('usage: miku-runtime manager feeds posted <run-id>');
     const n = store.markFeedPosted(runId);
     print(json, { ok: true, runId, delivered: n }, `marked ${n} feed items of ${runId} as delivered.`);
     return 0;
@@ -246,7 +246,7 @@ async function cmdFeeds(store: NewsStore, args: Args): Promise<number> {
       `\n===== ${b.name} [${b.source}] =====`,
       b.error ? `⚠ fetch failed: ${b.error}` : b.items.length ? b.items.map(formatFeedItem).join('\n') : (b.note ?? 'nothing new'),
     ].join('\n')),
-    `\nAfter the feed messages are sent: botmux manager feeds posted ${runId}`,
+    `\nAfter the feed messages are sent: miku-runtime manager feeds posted ${runId}`,
   ].join('\n');
   print(json, { ok: true, runId, blocks }, text);
   return 0;
@@ -256,7 +256,7 @@ async function cmdArxiv(store: NewsStore, args: Args): Promise<number> {
   const sub = args.positional.shift();
   if (sub !== 'search') { process.stdout.write(`${ARXIV_USAGE}\n`); return sub ? 2 : 0; }
   const words = args.positional.join(' ').trim();
-  if (!words) throw new Error('usage: botmux manager arxiv search "<words>"');
+  if (!words) throw new Error('usage: miku-runtime manager arxiv search "<words>"');
   const items = await searchArxiv(words, {
     max: Number(flag(args, '--max') ?? 10),
     category: flag(args, '--category'),
@@ -283,7 +283,7 @@ export async function cmdNews(args: Args, dataDir: string): Promise<number> {
       case 'collect': return await cmdCollect(store, args);
       case 'posted': {
         const runId = args.positional[0];
-        if (!runId) throw new Error('usage: botmux manager news posted <run-id>');
+        if (!runId) throw new Error('usage: miku-runtime manager news posted <run-id>');
         const n = store.markPosted(runId, flag(args, '--message'));
         print(args.flags.has('--json'), { ok: true, runId, delivered: n }, `marked ${n} tweets of ${runId} as delivered.`);
         return 0;
@@ -298,7 +298,7 @@ export async function cmdNews(args: Args, dataDir: string): Promise<number> {
       }
       case 'config': {
         const dir = flag(args, '--project');
-        if (!dir) throw new Error('usage: botmux manager news config --project DIR');
+        if (!dir) throw new Error('usage: miku-runtime manager news config --project DIR');
         store.setSetting('project', resolve(dir));
         print(false, {}, `news project → ${resolve(dir)}`);
         return 0;

@@ -94,7 +94,7 @@ describe('curator prompt and handoff', () => {
 describe('rotation (per user)', () => {
   function setup() {
     const root = tmp();
-    process.env.BOTMUX_MANAGER_HOME = join(root, 'manager');
+    process.env.MIKUBOT_MANAGER_HOME = join(root, 'manager');
     const db = join(root, 'db.sqlite');
     const users = new UserStore(db); const memory = new MemoryStore(db); const epochs = new EpochStore(db);
     users.add({ userId: 'alice', name: 'Alice', contact: 'on_a' });

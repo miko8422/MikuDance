@@ -64,7 +64,8 @@ npm run runtime:build
 npm run runtime:serve
 ```
 
-Set `MIKUBOT_RUNTIME_DATA` to choose the runtime SQLite location. The default is `~/.mikubot/runtime/runtime.sqlite`.
+Set `MIKUBOT_RUNTIME_DATA_DIR` to choose the runtime data directory. The
+default is `~/.mikubot/runtime/runtime.sqlite`.
 
 ## Runtime API
 
@@ -88,7 +89,10 @@ Mutating requests can use `Authorization: Bearer <runtime-token>`.
 
 ## Repository boundaries
 
-`src/runtime` is the foundation. Existing Lark, ManagerBot and content features remain application modules while they are migrated to the runtime interfaces. Provider-specific process details belong in `src/runtime/providers` or an adapter plugin. No application feature should reach into the SQLite tables directly.
+`src/runtime` is the foundation. Manager CLI and Lark ingress are runtime
+adapters. Provider-specific process details belong in `src/runtime/providers`
+or an adapter plugin. No application feature should reach into the SQLite
+tables directly.
 
 ## Verification
 

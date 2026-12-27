@@ -10,7 +10,7 @@ import { parseJsonAnswer, type AgentRunner } from './agent-runner.js';
 import { FEED_SOURCES, type FeedItem } from './feeds.js';
 import type { NewsStore } from './news.js';
 import { formatFeedItem, formatPost, groupPicks } from './news-cli.js';
-import { resolveReactionEmoji } from '../im/lark/reaction-emoji.js';
+import { resolveReactionEmoji } from '../runtime/lark-reactions.js';
 import { DEFAULT_DIGEST, userFolder, type DigestSettings, type ManagerUser, type UserStore } from './users.js';
 
 export const DIGEST_BLOCKS = ['x', 'ainews', 'hn', 'papers', 'github'] as const;

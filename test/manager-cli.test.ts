@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseEnvFile, parseManagerArgs } from '../src/manager/cli.js';
 import { renderManagerAgentsMd } from '../src/manager/agents-md.js';
 
-describe('botmux manager cli helpers', () => {
+describe('miku-runtime manager cli helpers', () => {
   it('parses value and boolean flags in both spellings', () => {
     const args = parseManagerArgs(['--cwd', '/tmp/x', '--task=修复 bug', '--alive', 'ref']);
     expect('error' in args).toBe(false);
@@ -22,7 +22,7 @@ describe('botmux manager cli helpers', () => {
     const md = renderManagerAgentsMd();
     expect(md).toContain('--react <EMOJI>');
     expect(md).toContain('FINGERHEART');
-    expect(md).toContain('botmux manager launch');
+    expect(md).toContain('miku-runtime manager launch');
     expect(md).toContain('clickable link');
   });
 });

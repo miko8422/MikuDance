@@ -4,7 +4,7 @@
 // handoff are curated from the conversation, then the session is closed so the
 // next message starts fresh with the handoff in its instructions.
 //
-// Timing comes from botmux's own logs, so it works for any CLI: the chat's
+// Timing comes from MikuBot Runtime's own logs, so it works for any CLI: the chat's
 // inbound queue (user messages) and the session's turn-sends (bot replies).
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -51,7 +51,7 @@ export function scoreAt(nowMs: number, completedAtMs: number, s0: number, c: Ret
   return Math.max(0, s0 - c.K * Math.log1p(tau / c.TSeconds));
 }
 
-// ─── conversation from botmux logs ─────────────────────────────────────────
+// ─── conversation from miku-runtime logs ─────────────────────────────────────────
 
 export interface ConvMessage { role: 'user' | 'assistant'; text: string; at: number; }
 

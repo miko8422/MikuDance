@@ -19,18 +19,18 @@ export type DigestTranscriptKind = 'codex' | 'claude';
 
 const MAX_TEXT = 2000;
 
-/** Strip botmux/CLI envelopes and keep only what the human actually asked. */
+/** Strip miku-runtime/CLI envelopes and keep only what the human actually asked. */
 export function cleanPromptText(raw: string): string {
   let text = raw;
   const open = text.indexOf('<user_message>');
   const close = text.lastIndexOf('</user_message>');
   if (open >= 0 && close > open) text = text.slice(open + '<user_message>'.length, close);
-  // Trigger/headless turns carry the real instruction in <botmux_task>.
-  const task = text.match(/<botmux_task\b[^>]*>([\s\S]*?)<\/botmux_task>/);
+  // Trigger/headless turns carry the real instruction in <miku_task>.
+  const task = text.match(/<miku_task\b[^>]*>([\s\S]*?)<\/miku_task>/);
   if (task) text = task[1]!;
   text = text
     .replace(/^Headless request received from the local Botmux CLI\.$/m, '')
-    .replace(/<(botmux_[a-z_]+)\b[^>]*>[\s\S]*?<\/\1>/g, '')
+    .replace(/<(miku-runtime_[a-z_]+)\b[^>]*>[\s\S]*?<\/\1>/g, '')
     .replace(/<(session_id|environment_context|system-reminder|role)\b[^>]*>[\s\S]*?<\/\1>/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

@@ -11,12 +11,12 @@ import { curatorPrompt } from '../src/manager/curator.js';
 
 const dirs: string[] = [];
 let prevHome: string | undefined;
-beforeEach(() => { __resetIngressNotices(); prevHome = process.env.BOTMUX_MANAGER_HOME; });
+beforeEach(() => { __resetIngressNotices(); prevHome = process.env.MIKUBOT_MANAGER_HOME; });
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  if (prevHome === undefined) delete process.env.BOTMUX_MANAGER_HOME; else process.env.BOTMUX_MANAGER_HOME = prevHome;
+  if (prevHome === undefined) delete process.env.MIKUBOT_MANAGER_HOME; else process.env.MIKUBOT_MANAGER_HOME = prevHome;
 });
-function tmp() { const d = mkdtempSync(join(tmpdir(), 'mgr-grp-')); dirs.push(d); process.env.BOTMUX_MANAGER_HOME = join(d, 'manager'); return d; }
+function tmp() { const d = mkdtempSync(join(tmpdir(), 'mgr-grp-')); dirs.push(d); process.env.MIKUBOT_MANAGER_HOME = join(d, 'manager'); return d; }
 
 describe('group profiles', () => {
   it('registers a group as one shared profile, separate from member matching', () => {
@@ -47,7 +47,7 @@ describe('group profiles', () => {
     expect(ok.allowed).toBe(true);
     expect(bindings.get('oc_team')).toBe(userFolder(users.get('infra')!));
     expect((await groupIngress('oc_other', deps)).allowed).toBe(false);
-    expect(notices[0]).toContain('botmux manager groups add <群名-id> --chat oc_other');
+    expect(notices[0]).toContain('miku-runtime manager groups add <群名-id> --chat oc_other');
     expect(users.pendingChats()).toMatchObject([{ chatId: 'oc_other', name: 'Random chat' }]);
   });
 

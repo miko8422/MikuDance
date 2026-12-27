@@ -1,4 +1,4 @@
-// Slash commands MikuDance answers itself in ManagerBot chats, before botmux
+// Slash commands MikuDance answers itself in ManagerBot chats, before miku-runtime
 // or the CLI sees them. Settings land on the chat's profile (a member's DM, or
 // a registered group), so they survive conversation rotations.
 //
@@ -11,7 +11,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CODEX_REASONING_EFFORTS, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
-import { EXECUTOR_CLIS, isExecutorCli } from './executors.js';
+export const EXECUTOR_CLIS = ['codex', 'claude-code', 'agy'] as const;
+export type ExecutorCli = typeof EXECUTOR_CLIS[number];
+export function isExecutorCli(cli: string): cli is ExecutorCli {
+  return (EXECUTOR_CLIS as readonly string[]).includes(cli);
+}
 import type { EpochStore } from './lifecycle.js';
 import type { MemoryStore } from './memory.js';
 import type { ManagerRegistry } from './registry.js';
@@ -147,7 +151,7 @@ function help(c: CommandCaller): string {
     .filter(cmd => cmd.level !== 'admin' || c.isAdmin)
     .map(cmd => `\`${cmd.usage}\` — ${cmd.desc}`);
   const extra = c.isAdmin
-    ? '\n\n管理员还可以用 botmux 自带命令（/restart /term /dashboard /cd /repo /mcp …）。'
+    ? '\n\n管理员还可以用 miku-runtime 自带命令（/restart /term /dashboard /cd /repo /mcp …）。'
     : '';
   const note = c.profile.kind === 'group' && !canChange(c) ? '\n\n（这个群的设置只有提醒名单成员能改）' : '';
   return `**命令**\n${lines.join('\n')}${extra}${note}\n\n其他事直接跟我说就好，比如「在 ~/work/x 开个 codex 会话」。`;
@@ -311,7 +315,7 @@ function groupsList(deps: CommandDeps): string {
   const pending = deps.users.pendingChats();
   const lines = ['**已登记的群**', ...(groups.length ? groups.map(g => `· \`${g.userId}\` ${g.name}  提醒：${(g.settings.notify ?? []).join('、') || '无'}`) : ['（无）'])];
   if (pending.length) {
-    lines.push('', '**待登记**（在主机上运行 `botmux manager groups add <id> --chat <chat>`）');
+    lines.push('', '**待登记**（在主机上运行 `miku-runtime manager groups add <id> --chat <chat>`）');
     for (const p of pending) lines.push(`· ${p.name ?? '(未命名)'} \`${p.chatId}\``);
   }
   return lines.join('\n');

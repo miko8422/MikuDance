@@ -1,6 +1,6 @@
 // ManagerBot front door: only registered profiles get a session — a team
 // member in their DM, or a registered group chat (one shared user). The chat
-// is bound to the profile's own ManagerBot folder (botmux's per-chat
+// is bound to the profile's own ManagerBot folder (MikuBot Runtime's per-chat
 // working-dir binding) before the session spawns, so each profile's session
 // runs with its own instructions, memory and handoff.
 import type { ManagerUser, UserStore } from './users.js';
@@ -29,10 +29,10 @@ export type IngressResult =
 const lastNotice = new Map<string, number>();
 const NOTICE_EVERY_MS = 60 * 60_000;
 
-export const UNREGISTERED_TEXT = '你好～这个机器人目前只为已登记的团队成员服务。请联系管理员把你加入（botmux manager users add）。';
+export const UNREGISTERED_TEXT = '你好～这个机器人目前只为已登记的团队成员服务。请联系管理员把你加入（miku-runtime manager users add）。';
 export const SUSPENDED_TEXT = '你的账号目前已被暂停使用，如有疑问请联系管理员。';
 export function unregisteredGroupText(chatId: string): string {
-  return `这个群还没有登记为 ManagerBot 的工作空间。管理员可以运行：\nbotmux manager groups add <群名-id> --chat ${chatId}`;
+  return `这个群还没有登记为 ManagerBot 的工作空间。管理员可以运行：\nmiku-runtime manager groups add <群名-id> --chat ${chatId}`;
 }
 
 async function findUser(sender: IngressSender, deps: IngressDeps): Promise<ManagerUser | undefined> {

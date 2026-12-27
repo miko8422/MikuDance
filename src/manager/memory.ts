@@ -155,5 +155,5 @@ export function renderMemory(entries: MemoryEntry[]): string {
 export function writeMemoryFile(folder: string, entries: MemoryEntry[]): void {
   const file = join(folder, 'memory', 'MEMORY.md');
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, `# Memory bank\n\n<!-- generated from the MikuDance memory store; edit via \`botmux manager memory\` -->\n\n${renderMemory(entries)}\n`);
+  writeFileSync(file, `# Memory bank\n\n<!-- generated from the MikuDance memory store; edit via \`miku-runtime manager memory\` -->\n\n${renderMemory(entries)}\n`);
 }

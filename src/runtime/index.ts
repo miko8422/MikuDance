@@ -12,4 +12,7 @@ export * from './input.js';
 export * from './terminal-gateway.js';
 export * from './runtime-api.js';
 export * from './isolation.js';
+export * from './http-client.js';
+export * from './lark-adapter.js';
+export * from './lark-reactions.js';
 

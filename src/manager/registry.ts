@@ -1,7 +1,7 @@
-// manager_bot session registry ("memory bank"): every botmux session the
+// manager_bot session registry ("memory bank"): every miku-runtime session the
 // manager has observed, grouped by project and working folder. It is fed only by
 // daemon digests and explicit manager actions (launch/close), and keeps a
-// session's last known request/reply after botmux itself has cleared or deleted
+// session's last known request/reply after miku-runtime itself has cleared or deleted
 // it. The manager's own chat never lands here — small tasks leave no trace.
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -30,7 +30,7 @@ export interface RegistrySession {
   latestReplyAt?: number;
   todos?: { done: number; total: number; current?: string };
   attention?: string;
-  /** Gone from botmux's own store (deleted) while its daemon was online. */
+  /** Gone from MikuBot Runtime's own store (deleted) while its daemon was online. */
   missing: boolean;
   observedAt: number;
 }
@@ -264,7 +264,7 @@ export class ManagerRegistry {
 
   /**
    * Merge one daemon's digest. Rows of this daemon that the digest no longer
-   * mentions were deleted from botmux: keep them, flagged missing (closed rows
+   * mentions were deleted from miku-runtime: keep them, flagged missing (closed rows
    * beyond the digest's recent-closed window are left untouched).
    */
   applyDigest(larkAppId: string, digests: SessionDigest[], observedAt = Date.now(), owner?: string): { upserted: number; missing: number } {

@@ -26,7 +26,7 @@ export interface RotationDeps {
   runAgent: AgentRunner;
   /** Rewrite the user's folder (instructions now include memory + handoff). */
   writeFolder(user: ManagerUser): void;
-  /** Close a live ManagerBot session; true when botmux confirmed it. */
+  /** Close a live ManagerBot session; true when miku-runtime confirmed it. */
   closeSession(sessionId: string): Promise<boolean>;
   /** Is this session still busy right now (fresh check before closing)? */
   isBusy(sessionId: string): boolean;
@@ -88,7 +88,7 @@ async function curateEpoch(epoch: Epoch, user: ManagerUser, deps: RotationDeps, 
   deps.writeFolder(user);
   if (closeAfter) {
     const closed = await deps.closeSession(epoch.sessionId);
-    if (!closed) throw new Error('botmux did not confirm the close');
+    if (!closed) throw new Error('miku-runtime did not confirm the close');
   }
   deps.epochs.finish(epoch.sessionId, closeAfter ? 'rotated' : 'closed-elsewhere', deps.now());
   if (closeAfter && epoch.rotateRequested) await deps.notifyRotated?.(user, epoch).catch(err => deps.log(`[manager] ${user.userId}: /new notice failed: ${err instanceof Error ? err.message : String(err)}`));

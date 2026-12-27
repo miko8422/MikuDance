@@ -93,7 +93,7 @@ export function isValidUserId(id: string): boolean {
 
 /** Root of all per-user ManagerBot folders. */
 export function managerHome(): string {
-  return process.env.BOTMUX_MANAGER_HOME ?? join(homedir(), '.botmux', 'manager');
+  return process.env.MIKUBOT_MANAGER_HOME ?? join(homedir(), '.mikubot', 'manager');
 }
 
 /** The user's private ManagerBot folder (its session cwd, rules and memory files). */
@@ -101,7 +101,7 @@ export function userFolder(user: Pick<ManagerUser, 'team' | 'userId'>): string {
   return join(managerHome(), 'teams', user.team, 'users', user.userId);
 }
 
-/** Default workspace root for a user's coding sessions (outside ~/.botmux). */
+/** Default workspace root for a user's coding sessions (outside the runtime state directory). */
 export function defaultUserRoot(userId: string): string {
   return join(homedir(), 'work', userId);
 }

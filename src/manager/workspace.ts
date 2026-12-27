@@ -1,6 +1,6 @@
 // Materialise one user's ManagerBot folder: instruction files (protocol +
 // identity + memory + handoff), memory/MEMORY.md, and their persona as the
-// botmux per-chat role of their DM. Called at registration, on first DM, after
+// miku-runtime per-chat role of their DM. Called at registration, on first DM, after
 // explicit memory edits and at every session rotation.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';

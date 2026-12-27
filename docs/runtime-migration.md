@@ -1,8 +1,9 @@
 # MikuBot Runtime migration
 
 This repository now has a provider-neutral runtime foundation under
-`src/runtime`. The ManagerBot features remain above that layer as application
-plugins while their old process and registry calls are migrated.
+`src/runtime`. Manager CLI and Lark ingress use the Runtime API. The old
+product shell remains in the source tree as a legacy surface while callers
+move to the runtime boundary.
 
 ## Runtime invariants
 
@@ -57,7 +58,8 @@ commands. A server-API client can replace it without changing the supervisor.
 | 6 | Terminal grants and Runtime HTTP API |
 | 7 | ManagerBot policy layer and isolated config/memory/capabilities |
 
-The remaining ManagerBot and Lark code is an application surface. It must call
-the Runtime API and contracts instead of reaching into botmux daemon IPC or
-legacy manager tables. The final branch does not add a compatibility backend.
+`src/manager/cli.ts`, `src/manager/sync.ts` and `src/im/lark/runtime-adapter.ts`
+are the migration seams. They call the Runtime API and contracts instead of
+reaching into legacy daemon IPC. The final runtime branch does not add a
+compatibility backend.
 

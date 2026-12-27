@@ -11,15 +11,15 @@ import { parseManagerArgs, resolveCaller } from '../src/manager/cli.js';
 
 const dirs: string[] = [];
 let prevHome: string | undefined;
-beforeEach(() => { __resetIngressNotices(); prevHome = process.env.BOTMUX_MANAGER_HOME; });
+beforeEach(() => { __resetIngressNotices(); prevHome = process.env.MIKUBOT_MANAGER_HOME; });
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  if (prevHome === undefined) delete process.env.BOTMUX_MANAGER_HOME; else process.env.BOTMUX_MANAGER_HOME = prevHome;
+  if (prevHome === undefined) delete process.env.MIKUBOT_MANAGER_HOME; else process.env.MIKUBOT_MANAGER_HOME = prevHome;
 });
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'mgr-users-')); dirs.push(root);
-  process.env.BOTMUX_MANAGER_HOME = join(root, 'manager');
+  process.env.MIKUBOT_MANAGER_HOME = join(root, 'manager');
   const db = join(root, 'registry.sqlite');
   return { root, db, users: new UserStore(db), memory: new MemoryStore(db), epochs: new EpochStore(db) };
 }
@@ -123,7 +123,7 @@ describe('caller scoping', () => {
     if ('error' in args) throw new Error(args.error);
     // No manager bot in bots.json here → a ManagerBot chat can't be recognised; host rules apply.
     expect(resolveCaller(args, f.users, {})).toEqual({ admin: true, scoped: false });
-    expect(() => resolveCaller(args, f.users, { BOTMUX_SESSION_ID: 's1', BOTMUX_LARK_APP_ID: 'local_exec' })).toThrow(/only be used from ManagerBot/);
+    expect(() => resolveCaller(args, f.users, { MIKUBOT_SESSION_ID: 's1', MIKUBOT_RUNTIME_APP_ID: 'local_exec' })).toThrow(/only be used from ManagerBot/);
     const as = parseManagerArgs(['--as', 'alice']);
     if ('error' in as) throw new Error(as.error);
     expect(resolveCaller(as, f.users, {})).toMatchObject({ user: { userId: 'alice' }, scoped: true });

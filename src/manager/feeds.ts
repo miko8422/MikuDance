@@ -24,7 +24,7 @@ export const FEED_SOURCES: ReadonlyArray<{ id: Exclude<FeedSource, 'arxiv'>; nam
   { id: 'github', name: 'GitHub Trending', reshowAfterDays: 7 },
 ];
 
-const UA = 'Mozilla/5.0 (Macintosh) botmux-manager/1.0';
+const UA = 'Mozilla/5.0 (Macintosh) miku-runtime-manager/1.0';
 
 async function get(url: string, accept = '*/*'): Promise<string> {
   const res = await fetch(url, { headers: { 'user-agent': UA, accept }, signal: AbortSignal.timeout(30_000) });

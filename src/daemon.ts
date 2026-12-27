@@ -28148,7 +28148,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         try {
           const results = await mgr.syncRegistry(mgr.registry, dataDir, id => mgr.users.byExecutor(id)?.userId);
           const failed = results.filter(r => !r.ok);
-          if (failed.length) logger.warn(`[manager] registry sync: ${failed.map(f => `${f.larkAppId}: ${f.error}`).join('; ')}`);
+          if (failed.length) logger.warn(`[manager] runtime sync: ${failed.map(f => `${f.runtime}: ${f.error}`).join('; ')}`);
 
           // Watchers: brief written outside the conversation, buzzed to whoever set the watch.
           const fired = mgr.dueWatches(mgr.registry.listWatches('active'), id => mgr.registry.get(id))

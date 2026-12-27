@@ -1,7 +1,7 @@
 /**
  * Stable contracts for the MikuBot foundation runtime.
  *
- * The contracts deliberately know nothing about Lark, botmux, news feeds, or
+ * The contracts deliberately know nothing about Lark, chat products, news feeds, or
  * a particular model vendor. Those concerns belong to ManagerBot applications
  * and provider plugins.
  */

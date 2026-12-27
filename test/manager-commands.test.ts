@@ -12,7 +12,7 @@ const dirs: string[] = [];
 let prevHome: string | undefined;
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  if (prevHome === undefined) delete process.env.BOTMUX_MANAGER_HOME; else process.env.BOTMUX_MANAGER_HOME = prevHome;
+  if (prevHome === undefined) delete process.env.MIKUBOT_MANAGER_HOME; else process.env.MIKUBOT_MANAGER_HOME = prevHome;
   setSessionModelPreference(undefined);
 });
 
@@ -24,8 +24,8 @@ const CATALOG: CatalogModel[] = [
 function setup(opts: { live?: { busy: boolean } } = {}) {
   const d = mkdtempSync(join(tmpdir(), 'mgr-cmd-'));
   dirs.push(d);
-  prevHome = process.env.BOTMUX_MANAGER_HOME;
-  process.env.BOTMUX_MANAGER_HOME = join(d, 'home');
+  prevHome = process.env.MIKUBOT_MANAGER_HOME;
+  process.env.MIKUBOT_MANAGER_HOME = join(d, 'home');
   const db = join(d, 'db.sqlite');
   const users = new UserStore(db);
   const memory = new MemoryStore(db);

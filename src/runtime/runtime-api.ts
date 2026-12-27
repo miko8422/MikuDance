@@ -94,6 +94,27 @@ export class RuntimeApi {
         } as const;
         return json(response, 200, { session: await this.options.manager.switchProfile(manager.id, profile) });
       }
+      if (parts[2] === 'manager' && parts[3] === 'worker' && request.method === 'POST') {
+        if (!this.options.manager) return json(response, 503, { error: 'ManagerBot application is not configured' });
+        const body = await readJson(request);
+        const manager = this.supervisor.list('manager')[0] ?? await this.options.manager.createManager();
+        const session = await this.options.manager.spawnWorker(manager.id, {
+          cwd: String(body.cwd ?? process.cwd()),
+          title: typeof body.title === 'string' ? body.title : undefined,
+          taskId: typeof body.task === 'string' ? body.task : undefined,
+          provider: body.provider && typeof body.provider === 'object' ? body.provider as any : manager.provider,
+          backend: 'rex',
+          metadata: { task: String(body.task ?? '') },
+        }, body.origin === 'manager_plan' ? 'manager_plan' : 'user_request');
+        if (body.task) this.supervisor.queueControl({
+          sessionId: session.id,
+          mode: 'queue',
+          payload: String(body.task),
+          requestedBy: 'manager-api',
+          idempotencyKey: `launch:${session.id}`,
+        });
+        return json(response, 202, { session });
+      }
 
       if (parts[2] !== 'sessions') return json(response, 404, { error: 'not found' });
       const sessionId = parts[3];
@@ -103,6 +124,13 @@ export class RuntimeApi {
         return json(response, 200, { events: this.store.listEvents(session.id, Number(url.searchParams.get('after') ?? 0)) });
       }
       if (parts[4] === 'archive' && request.method === 'GET') return json(response, 200, { archive: this.store.getArchive(session.id) ?? null });
+      if (parts[4] === 'terminal-grant' && request.method === 'POST') {
+        const body = await readJson(request);
+        const scopes: Array<'read' | 'write'> = Array.isArray(body.scopes)
+          ? body.scopes.map(String).filter(scope => scope === 'read' || scope === 'write') as Array<'read' | 'write'>
+          : ['read'];
+        return json(response, 201, { grant: this.terminal.grant(session.id, String(body.principal ?? 'runtime-api'), scopes) });
+      }
       if (parts[4] === 'observe' && request.method === 'POST') return json(response, 200, { output: await this.supervisor.observe(session.id, 'runtime-api') });
       if (parts[4] === 'controls' && request.method === 'POST') {
         const body = await readJson(request);

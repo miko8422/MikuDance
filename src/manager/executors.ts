@@ -1,9 +1,9 @@
 // Per-profile executor bots. Each team member / group runs coding sessions on
 // its own apiOnly bot `local_<profile>_<cli>`: no Feishu connection, its own
-// BOT_HOME (so its own Codex history and session store), and botmux's sandbox
+// BOT_HOME (so its own Codex history and session store), and MikuBot Runtime's sandbox
 // limiting every session to the profile's workspace folders. Entries are
-// written into bots.json under botmux's own config lock and started with
-// `botmux start-bot` without touching other bots.
+// written into bots.json under MikuBot Runtime's own config lock and started with
+// `miku-runtime session start` without touching other bots.
 import { realpathSync } from 'node:fs';
 import { readRawConfig, writeRawConfigAtomic } from '../services/config-store.js';
 import { withFileLock } from '../utils/file-lock.js';
@@ -45,7 +45,7 @@ export function executorEntry(profile: ManagerUser, cli: ExecutorCli, template?:
 export interface ExecutorDeps {
   botsPath: string;
   users: UserStore;
-  /** `botmux start-bot` / restart for one bot. */
+  /** `miku-runtime session start` / restart for one bot. */
   startBot(appId: string): Promise<void>;
   restartBot(appId: string): Promise<void>;
   isOnline(appId: string): boolean;
@@ -83,7 +83,7 @@ export async function ensureExecutor(profile: ManagerUser, cli: ExecutorCli, dep
   if (profile.settings.executors?.[cli] !== appId) deps.users.update(profile.userId, { settings: { ...profile.settings, executors } });
   const deadline = Date.now() + (opts.waitMs ?? 90_000);
   while (!deps.isOnline(appId)) {
-    if (Date.now() >= deadline) throw new Error(`executor ${appId} did not come online; check \`botmux logs\``);
+    if (Date.now() >= deadline) throw new Error(`executor ${appId} did not come online; check \`miku-runtime logs\``);
     await deps.sleep(1500);
   }
   return appId;
