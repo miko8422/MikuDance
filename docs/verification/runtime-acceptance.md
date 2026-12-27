@@ -13,12 +13,17 @@ the Lark Runtime adapter and the package entrypoint.
 
 ## Full repository suite
 
-`npm test` was started, but the legacy daemon suite did not complete in this
-managed macOS environment. The observed failures are concentrated in old
-daemon, dashboard, tmux and loopback integration tests. Examples include
-`tmux new-session ... Operation not permitted`, 30-second loopback HTTP
-timeouts, and npm cache `EPERM` errors caused by root-owned files under
-`~/.npm`. The command was stopped after these environment failures continued.
+The escalated full run completed with **1,470 test files passing, 38 tests
+failing and 9 skipped**. The failures are outside the Runtime acceptance path
+and fall into a few known groups. Bun-specific tests could not find `bun`, the
+Kimi integration could not start its tmux backend, Darwin resource tests could
+not authenticate the host process marker, and one npm-pack probe hit the
+managed npm cache permission error. Two legacy manager transcript assertions
+were fixed by accepting both runtime and legacy envelopes.
+
+The full run also exposed existing product-shell checks for generated assets,
+native subagent hooks and update argument validation. Those need their own
+legacy-suite follow-up and are not required to exercise the new Runtime API.
 
 The Runtime acceptance suite above is independent of that legacy daemon path.
 The old daemon and its product-specific Lark dispatcher remain in the source

@@ -174,7 +174,7 @@ describe('package.json — lockfile safety and packaging', () => {
     // come back (`bin` → dist/cli.js, which needed a Node runtime + node-pty).
     expect(manifest.main).toBeUndefined();
     const binTargets = Object.values((manifest.bin ?? {}) as Record<string, string>);
-    expect(binTargets).toEqual(['scripts/botmux-launcher.sh']);
+    expect(binTargets).toEqual(['scripts/runtime-launcher.sh']);
     for (const target of binTargets) {
       expect(target.startsWith('dist/'), `${target} must not point into dist/`).toBe(false);
       expect(

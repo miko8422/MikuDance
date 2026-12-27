@@ -25,12 +25,13 @@ export function cleanPromptText(raw: string): string {
   const open = text.indexOf('<user_message>');
   const close = text.lastIndexOf('</user_message>');
   if (open >= 0 && close > open) text = text.slice(open + '<user_message>'.length, close);
-  // Trigger/headless turns carry the real instruction in <miku_task>.
-  const task = text.match(/<miku_task\b[^>]*>([\s\S]*?)<\/miku_task>/);
+  // Trigger/headless turns carry the real instruction in the runtime envelope.
+  // Accept the legacy envelope while old transcripts are still being read.
+  const task = text.match(/<(?:miku_task|botmux_task)\b[^>]*>([\s\S]*?)<\/(?:miku_task|botmux_task)>/);
   if (task) text = task[1]!;
   text = text
-    .replace(/^Headless request received from the local Botmux CLI\.$/m, '')
-    .replace(/<(miku-runtime_[a-z_]+)\b[^>]*>[\s\S]*?<\/\1>/g, '')
+    .replace(/^Headless request received from the local (?:MikuBot Runtime|Botmux) CLI\.$/m, '')
+    .replace(/<(?:miku-runtime|botmux)_[a-z_]+\b[^>]*>[\s\S]*?<\/(?:miku-runtime|botmux)_[a-z_]+>/g, '')
     .replace(/<(session_id|environment_context|system-reminder|role)\b[^>]*>[\s\S]*?<\/\1>/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
