@@ -20,6 +20,8 @@ if (command === 'health') {
   } finally {
     store.close();
   }
+} else if (command === 'serve') {
+  await import('./runtime-server.js');
 } else {
   console.error(`unknown command: ${command}`);
   process.exitCode = 1;

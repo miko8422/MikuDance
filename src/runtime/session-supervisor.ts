@@ -116,6 +116,37 @@ export class SessionSupervisor {
     return session;
   }
 
+  /** Replace the provider/backend process while preserving the logical session
+   * identity. The caller must write a checkpoint or epoch handoff first. */
+  async replaceProvider(sessionId: string, provider: SessionRecord['provider'], actor = 'runtime'): Promise<SessionRecord> {
+    const session = this.get(sessionId);
+    const oldHandle = this.handles.get(sessionId);
+    if (oldHandle) {
+      await this.backend.close(oldHandle);
+      this.handles.delete(sessionId);
+    }
+    session.provider = provider;
+    session.state = 'starting';
+    session.lastActivityAt = Date.now();
+    this.store.upsertSession(session);
+    this.store.appendEvent({ type: 'session.state_changed', sessionId, actor, payload: { state: 'starting', provider } });
+    try {
+      const handle = await this.backend.create(session);
+      this.handles.set(sessionId, handle);
+      session.terminalId = handle.terminalId;
+      session.state = 'idle';
+      session.lastActivityAt = Date.now();
+      this.store.upsertSession(session);
+      this.store.appendEvent({ type: 'session.state_changed', sessionId, actor, payload: { state: 'idle', provider } });
+      return session;
+    } catch (error) {
+      session.state = 'failed';
+      this.store.upsertSession(session);
+      this.store.appendEvent({ type: 'session.error', sessionId, actor, payload: { error: error instanceof Error ? error.message : String(error) } });
+      throw error;
+    }
+  }
+
   archive(sessionId: string, input: Omit<ArchiveRecord, 'sessionId' | 'eventStart' | 'eventEnd' | 'startedAt' | 'finishedAt' | 'provider' | 'model'>): ArchiveRecord {
     const session = this.get(sessionId);
     const events = this.store.listEvents(sessionId, 0, 100_000);

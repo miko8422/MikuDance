@@ -58,6 +58,10 @@ node dist/runtime-cli.js health
 node dist/runtime-cli.js providers
 node dist/runtime-cli.js sessions
 node dist/runtime-cli.js archives
+
+# runtime HTTP API
+npm run runtime:build
+npm run runtime:serve
 ```
 
 Set `MIKUBOT_RUNTIME_DATA` to choose the runtime SQLite location. The default is `~/.mikubot/runtime/runtime.sqlite`.
@@ -76,6 +80,8 @@ POST /api/runtime/sessions/:id/observe
 POST /api/runtime/sessions/:id/controls
 POST /api/runtime/sessions/:id/close
 GET  /api/runtime/archives
+POST /api/runtime/manager/input
+POST /api/runtime/manager/profile
 ```
 
 Mutating requests can use `Authorization: Bearer <runtime-token>`.

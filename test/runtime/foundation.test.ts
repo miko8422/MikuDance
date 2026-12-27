@@ -22,8 +22,10 @@ import {
 class FakeRexClient {
   readonly output = new Map<string, string>();
   readonly sent: Array<{ terminalId: string; text: string }> = [];
+  readonly created: string[] = [];
   async create(spec: SessionSpec): Promise<{ terminalId: string }> {
     const terminalId = `term-${spec.id}`;
+    this.created.push(`${spec.id}:${spec.provider.provider}:${spec.provider.model}`);
     this.output.set(terminalId, 'ready');
     return { terminalId };
   }
@@ -110,12 +112,18 @@ describe('foundation runtime contracts', () => {
 
   it('switches the ManagerBot provider profile through an epoch boundary', async () => {
     const store = makeStore();
-    const manager = new ManagerRuntime(store, new SessionSupervisor(store, new RexBackend(new FakeRexClient())), { defaultCwd: process.cwd(), isolationRoot: mkdtempSync(join(tmpdir(), 'miku-isolation-')) });
+    const rex = new FakeRexClient();
+    const manager = new ManagerRuntime(store, new SessionSupervisor(store, new RexBackend(rex)), { defaultCwd: process.cwd(), isolationRoot: mkdtempSync(join(tmpdir(), 'miku-isolation-')) });
     const session = await manager.createManager();
     const switched = await manager.switchProfile(session.id, {
       provider: 'claude', model: 'sonnet', toolsProfile: 'manager', mcpProfile: 'manager', skillsProfile: 'manager', contextBudget: 12_000,
     });
     expect(switched.provider.provider).toBe('claude');
+    expect(switched.state).toBe('idle');
+    expect((manager.supervisor as SessionSupervisor).list('manager')).toHaveLength(1);
+    expect(rex.created).toHaveLength(2);
+    expect(rex.created[0]).toMatch(/:codex:default$/);
+    expect(rex.created[1]).toMatch(/:claude:sonnet$/);
     expect(store.getHandoff(session.id)?.objective).toContain('claude/sonnet');
     store.close();
   });

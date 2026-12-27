@@ -64,6 +64,37 @@ export class RuntimeApi {
       if (parts.length === 3 && parts[2] === 'sessions' && request.method === 'GET') return json(response, 200, { sessions: this.supervisor.list() });
       if (parts.length === 3 && parts[2] === 'archives' && request.method === 'GET') return json(response, 200, { archives: this.store.listArchives(Number(url.searchParams.get('limit') ?? 100)) });
 
+      if (parts[2] === 'manager' && parts[3] === 'input' && request.method === 'POST') {
+        if (!this.options.manager) return json(response, 503, { error: 'ManagerBot application is not configured' });
+        const body = await readJson(request);
+        const existing = this.supervisor.list('manager')[0];
+        const manager = existing ?? await this.options.manager.createManager();
+        const wake = this.options.manager.submitInput({
+          source: String(body.source ?? 'http'),
+          conversationId: String(body.conversationId ?? body.chatId ?? manager.id),
+          actorId: String(body.actorId ?? body.userId ?? 'unknown'),
+          text: typeof body.text === 'string' ? body.text : undefined,
+          structuredIntent: body.structuredIntent ?? body.intent,
+          replyTarget: body.replyTarget && typeof body.replyTarget === 'object' ? body.replyTarget as Record<string, unknown> : undefined,
+        }, manager.id);
+        return json(response, 202, { managerSessionId: manager.id, wake });
+      }
+      if (parts[2] === 'manager' && parts[3] === 'profile' && request.method === 'POST') {
+        if (!this.options.manager) return json(response, 503, { error: 'ManagerBot application is not configured' });
+        const body = await readJson(request);
+        const manager = this.supervisor.list('manager')[0] ?? await this.options.manager.createManager();
+        const profile = {
+          provider: String(body.provider ?? 'codex'),
+          model: String(body.model ?? 'default'),
+          reasoningMode: typeof body.reasoningMode === 'string' ? body.reasoningMode : undefined,
+          toolsProfile: String(body.toolsProfile ?? 'manager'),
+          mcpProfile: String(body.mcpProfile ?? 'manager'),
+          skillsProfile: String(body.skillsProfile ?? 'manager'),
+          contextBudget: Number(body.contextBudget ?? manager.provider.contextBudget),
+        } as const;
+        return json(response, 200, { session: await this.options.manager.switchProfile(manager.id, profile) });
+      }
+
       if (parts[2] !== 'sessions') return json(response, 404, { error: 'not found' });
       const sessionId = parts[3];
       if (!sessionId) return json(response, 404, { error: 'not found' });

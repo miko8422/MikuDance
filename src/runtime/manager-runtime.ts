@@ -102,16 +102,16 @@ export class ManagerRuntime {
     const session = this.supervisor.get(managerSessionId);
     const previous = session.epochId;
     const handoff = this.epochs.rollover({ session, objective: `Continue ManagerBot with ${profile.provider}/${profile.model}.` }, previous);
-    session.provider = profile;
     session.epochId = handoff.epochId;
     this.store.upsertSession(session);
+    const restarted = await this.supervisor.replaceProvider(managerSessionId, profile, 'manager-command');
     this.store.appendEvent({
       type: 'session.state_changed',
       sessionId: managerSessionId,
       actor: 'manager-command',
       payload: { state: session.state, provider: profile.provider, model: profile.model, reason: 'runtime/model switch' },
     });
-    return session;
+    return restarted;
   }
 
   /** Scheduled jobs are intentionally manager-only. Heavy work must be
