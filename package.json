@@ -1,13 +1,13 @@
 {
-  "name": "botmux",
+  "name": "miku-runtime",
   "version": "0.0.0",
-  "description": "Bridge between IM platforms and AI coding CLIs \u2014 one topic, one CLI session with live streaming",
+  "description": "Local agent runtime and ManagerBot harness for Codex, Claude Code, and agy sessions",
   "type": "module",
   "bin": {
-    "botmux": "scripts/botmux-launcher.sh"
+    "miku-runtime": "scripts/runtime-launcher.sh"
   },
   "files": [
-    "scripts/botmux-launcher.sh",
+    "scripts/runtime-launcher.sh",
     "scripts/postinstall-bin.mjs",
     "scripts/install-path-entry.mjs",
     "README.md",
@@ -55,6 +55,9 @@
     "test:codex": "vitest run --project e2e test/codex-input.e2e.ts",
     "test:gemini": "vitest run --project e2e test/gemini-input.e2e.ts",
     "test:agy": "vitest run --project e2e test/agy-input.e2e.ts",
+    "runtime:test": "vitest run --project unit test/runtime/foundation.test.ts",
+    "runtime:check": "tsc --noEmit",
+    "runtime:build": "tsc",
     "bench:resource": "node --expose-gc --import tsx scripts/bench-resource.ts",
     "test:e2e-browser:setup": "tsx test/e2e-browser/setup-login.ts",
     "test:e2e-browser": "tsx scripts/run-e2e.ts",
@@ -119,7 +122,7 @@
   "packageManager": "bun@1.4.2",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/deepcoldy/botmux.git"
+    "url": "git+https://github.com/miko8422/MikuDance.git"
   },
   "license": "MIT",
   "trustedDependencies": [
